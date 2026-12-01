@@ -12,3 +12,5 @@ tldextract
 # resume builder (PDF export uses Microsoft Word via COM, Windows only)
 python-docx
 pymupdf
+# tests (python -m pytest -q)
+pytest

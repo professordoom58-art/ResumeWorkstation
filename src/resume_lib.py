@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Resume generator: DOCX + PDF (via Word COM), to the layout in CLAUDE.md "Resume specification"."""
-import docx, os, subprocess, sys
+import docx, os, subprocess
 from docx.shared import Pt, Mm, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml.ns import qn

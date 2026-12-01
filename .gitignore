@@ -21,6 +21,9 @@ src/browser/shots/
 src/browser/node_modules/
 *.log
 
+# ---- Perch agent state: plans, session logs, local scratch ----
+.perch/
+
 # ---- Python / tooling ----
 .venv/
 __pycache__/
@@ -35,3 +38,8 @@ src/content.py
 src/names.py
 src/gen.py
 src/batches/
+
+# ---- browser cookies / session exports: logins, never commit ----
+*cookies*.txt
+*cookies*.json
+*.cookies

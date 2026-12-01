@@ -27,8 +27,13 @@ def fact_check(spec):
     base_f, prof_f = os.path.join(ROOT, "profile", "resume_base.json"), os.path.join(ROOT, "profile", "PROFILE.md")
     if not os.path.exists(base_f):
         return ["profile/resume_base.json missing - write it from the resume first"]
-    base = json.load(open(base_f, encoding="utf-8"))
-    known = json.dumps(base, ensure_ascii=False) + (open(prof_f, encoding="utf-8").read() if os.path.exists(prof_f) else "")
+    with open(base_f, encoding="utf-8") as f:
+        base = json.load(f)
+    prof = ""
+    if os.path.exists(prof_f):
+        with open(prof_f, encoding="utf-8") as f:
+            prof = f.read()
+    known = json.dumps(base, ensure_ascii=False) + prof
     known_nums = set(NUM.findall(known.replace(",", "")))
     errs = []
     if spec["name"] != base["name"]:
@@ -57,7 +62,8 @@ REQUIRED = ("name", "title_line", "contact", "summary", "experience", "education
 
 
 def main(spec_path, skip_check=False):
-    spec = json.load(open(spec_path, encoding="utf-8"))
+    with open(spec_path, encoding="utf-8") as f:
+        spec = json.load(f)
     missing = [k for k in REQUIRED if k not in spec]
     if missing:
         sys.exit(f"spec is missing: {', '.join(missing)}")

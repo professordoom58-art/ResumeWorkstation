@@ -19,3 +19,15 @@ title_exclude: ['customer (support|service|care)', '\bbpo\b', 'data entry']
 pay_floor_month: 20000
 max_years_asked: 3
 require_any: []
+
+# Optional: vocabulary for src/rank_leads.py. Without it, match_keywords -> proved skills, search_terms -> target
+# roles, title_exclude -> off-target roles, named tools in PROFILE.md's NEVER list -> skills never claimed.
+# Weights are points per hit (doubled when the word is in the title); 45 points of hits is a full skills score.
+rubric:
+  skills_strong: {skill one: 10, tool two: 8}          # proven in PROFILE.md
+  skills_knowledge: {training topic: 5}                # course/certificate knowledge only: half weight, flagged
+  skills_none: {tool never used: -10}                  # costs points when a posting demands it
+  target_roles: [example role one, example role two]
+  off_target: [customer support, telecaller]           # whole-word title phrases this applicant does not want
+  degree_match: 'b\.?\s?sc|bachelor of science'        # regex: the applicant's degree family (+15)
+  degree_other: 'm\.?\s?sc|ph\.?d|mba'                 # regex: a higher/different degree asked (-10)

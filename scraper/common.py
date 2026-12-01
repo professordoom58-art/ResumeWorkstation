@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Shared helpers: config, polite fetching, robots.txt, email + date extraction."""
-import os, re, time, json, datetime, urllib.parse, urllib.robotparser
+import os, re, time, json, datetime, threading, urllib.parse, urllib.robotparser
 from email.utils import parsedate_to_datetime
 from bs4 import BeautifulSoup
 import requests, yaml
@@ -17,6 +17,7 @@ IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp")
 
 _last_hit = {}
 _robots = {}
+_lock = threading.Lock()  # find_jobs.py calls robots_ok/polite_get from a worker thread
 
 
 def cfg(path=None):
@@ -34,17 +35,17 @@ def robots_ok(url, delay=None):
     delay = delay or 3.0
     parts = urllib.parse.urlsplit(url)
     base = f"{parts.scheme}://{parts.netloc}"
-    rp = _robots.get(base)
-    if rp is None:
+    with _lock:
+        got = _robots.get(base)
+    if got is None:
         rp = urllib.robotparser.RobotFileParser()
         try:
             rp.set_url(base + "/robots.txt")
             rp.read()
         except Exception:
-            _robots[base] = "unreadable"
             rp = None
-        _robots[base] = rp if rp is not None else "unreadable"
-    got = _robots.get(base)
+        with _lock:
+            got = _robots.setdefault(base, rp if rp is not None else "unreadable")
     if got == "unreadable":
         return True
     try:
@@ -55,21 +56,30 @@ def robots_ok(url, delay=None):
 
 def polite_get(url, delay=None, timeout=30):
     """GET with per-host delay. Returns (text, status) or (None, reason)."""
+    text, status, _ = polite_get_url(url, delay, timeout)
+    return text, status
+
+
+def polite_get_url(url, delay=None, timeout=30):
+    """polite_get that also returns the final URL after redirects: (text, status, final_url)."""
     delay = delay or 3.0
     host = urllib.parse.urlsplit(url).netloc
-    last = _last_hit.get(host, 0)
-    wait = delay - (time.time() - last)
-    if wait > 0:
-        time.sleep(wait)
+    with _lock:  # reserve this host's next slot, so two threads can never hit it closer than `delay`
+        now = time.time()
+        slot = max(now, _last_hit.get(host, 0) + delay)
+        _last_hit[host] = slot
+    if slot > now:
+        time.sleep(slot - now)
     try:
         r = requests.get(url, headers=HEADERS, timeout=timeout)
-        _last_hit[host] = time.time()
         if r.status_code == 200:
-            return r.text, 200
-        return None, r.status_code
+            return r.text, 200, r.url
+        return None, r.status_code, r.url
     except Exception as e:
-        _last_hit[host] = time.time()
-        return None, f"ERR:{type(e).__name__}"
+        return None, f"ERR:{type(e).__name__}", url
+    finally:
+        with _lock:
+            _last_hit[host] = max(_last_hit.get(host, 0), time.time())
 
 
 def soup(html):

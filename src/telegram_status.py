@@ -36,6 +36,8 @@ if sys.stdout is None:  # pythonw.exe (Task Scheduler) has no console: log to a 
 else:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.path.insert(0, os.path.join(ROOT, "scraper"))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from safeio import atomic_json, read_json  # noqa: E402
 CFG_F = os.path.join(ROOT, "profile", "telegram.json")
 STATE_F = os.path.join(ROOT, "profile", "telegram_state.json")
 TASK = "ResumeWorkstation Telegram Status"
@@ -70,7 +72,7 @@ def call(method, **params):
 def chat_id():
     if not os.path.exists(CFG_F):
         sys.exit("no chat id yet - message the bot, then run --setup")
-    return json.load(open(CFG_F, encoding="utf-8"))["chat_id"]
+    return read_json(CFG_F)["chat_id"]
 
 
 def send(text):
@@ -83,10 +85,29 @@ def esc(s):
 
 
 def local_dt(iso):
+    """Naive local datetime from an ISO string (with or without zone), or None."""
+    if not iso:
+        return None
     try:
-        return datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+        d = datetime.datetime.fromisoformat(str(iso).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+
+
+def tidy(text):
+    """Posting titles are full of pipes and repeated spacing: turn them into one readable phrase."""
+    t = re.sub(r"\s*\|+\s*", " · ", str(text or ""))
+    t = re.sub(r"\s*[–—-]\s*$", "", t)
+    return re.sub(r"\s+", " ", t).strip(" ·,|")
+
+
+def clip(text, n):
+    """Truncate on a word boundary, then re-clean the ends, so a cut never leaves a dangling separator."""
+    t = tidy(text)
+    if len(t) > n:
+        t = t[:n].rsplit(" ", 1)[0] if " " in t[:n] else t[:n]
+    return re.sub(r"[\s·,|]+$", "", t)
 
 
 def category(title):
@@ -105,76 +126,120 @@ def read_excel(today):
     if not os.path.exists(path):
         return None
     import openpyxl
-    ws = openpyxl.load_workbook(path, read_only=True, data_only=True).worksheets[0]
-    rows = list(ws.iter_rows(values_only=True))
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:  # read-only workbooks keep the file open until closed; Excel and Windows can't write it meanwhile
+        ws = None
+        for s in wb.worksheets:
+            first = next(s.iter_rows(min_row=1, max_row=1, values_only=True), ())
+            if {"ID", "Status"} <= {str(h) for h in first if h is not None}:
+                ws = s
+                break
+        ws = ws or wb.worksheets[0]
+        rows = list(ws.iter_rows(values_only=True))
+    finally:
+        wb.close()
     hdr = [str(h) for h in rows[0]]
     return [dict(zip(hdr, r)) for r in rows[1:] if r and r[0]]
 
 
 def build_status():
+    """One short message: header, sweep, pipeline, what is next, what was last sent, anything wrong.
+
+    Design rules (26 Nov 2026, owner: the old message was cluttered):
+    - at most 6 lines, one idea per line, never the same count twice;
+    - no job-type or fit histograms, no WhatsApp figures while WhatsApp sending is off;
+    - a failure is only reported for the channel actually in use (email), and only as one short line;
+    - roles the owner ruled out (MR / business development / sales) are counted as off-role, not as work left.
+    """
     now = datetime.datetime.now()
     today = now.date().isoformat()
-    lines = [f"<b>📋 Job hunt — {now:%d %b, %H:%M}</b>"]
+    BL = chr(10) + "⏭ "   # a new line that starts with the same marker
+    lines = [f"📋 <b>{now:%d %b, %H:%M}</b>"]
+    warn = []
 
-    # sweep
+    # --- sweep: one line, and only while it is running or finished today
     pf = os.path.join(ROOT, "jobs", "progress.json")
-    p = json.load(open(pf, encoding="utf-8")) if os.path.exists(pf) else {}
+    try:
+        p = read_json(pf, {}) or {}
+    except ValueError:  # corrupt file: report it instead of crashing the scheduled task
+        p = {"state": "unreadable"}
     if p.get("date") == today and p.get("state") == "running":
-        age = (now - datetime.datetime.fromisoformat(p["updated"])).total_seconds() / 60
-        stale = " ⚠️ no update for %d min — stopped?" % age if age > 15 else ""
-        lines.append(f"🔎 <b>Sweep running</b>: query {p['queries_done']}/{p['queries_total']} "
-                     f"({esc(p['term'])} @ {esc(p['location'])}) — {p['leads']}/{p['target']} leads{stale}")
+        upd = local_dt(p.get("updated"))
+        age = (now - upd).total_seconds() / 60 if upd else None
+        if age is not None and age > 15:
+            warn.append(f"sweep silent for {int(age)} min")
+        where = f"{esc(p.get('term', ''))} @ {esc(p.get('location', ''))}" if p.get("term") else ""
+        lines.append(f"🔎 {p.get('queries_done', '?')}/{p.get('queries_total', '?')}"
+                     + (f" · {where}" if where else "")
+                     + f" · <b>+{p.get('leads', 0)}</b> new")
     elif p.get("date") == today and p.get("state") == "finished":
-        lines.append(f"🔎 Sweep done: <b>{p['leads']}/{p['target']}</b> leads found")
-    else:
-        lines.append("🔎 Sweep: not run yet today")
+        lines.append(f"🔎 sweep finished · <b>+{p.get('leads', 0)}</b> new")
+    elif p.get("state") == "unreadable":
+        warn.append("jobs/progress.json is unreadable")
+    elif p.get("date") != today:
+        warn.append("sweep not run today")
 
-    # excel
+    # --- pipeline: one line
     rows = read_excel(today) or []
     by_id = {str(r.get("ID")): r for r in rows}
+    try:
+        from rank_leads import _off_target
+    except Exception:
+        _off_target = lambda role: False
     if rows:
         st = Counter(str(r.get("Status") or "") for r in rows)
-        left = st.get("To Send", 0) + st.get("Approved", 0)
+        off = [r for r in rows if _off_target(str(r.get("Role / Opening") or "").lower())
+               and str(r.get("Status") or "") in ("To Send", "Approved")]
+        q = [r for r in rows if str(r.get("Status") or "") in ("To Send", "Approved")
+             and not _off_target(str(r.get("Role / Opening") or "").lower())]
         done = sum(v for k, v in st.items() if k in ("Sent", "Followed Up", "Replied", "Interview", "Offer"))
         skipped = sum(v for k, v in st.items() if k.startswith("Skipped") or k in ("Rejected", "Bounced", "Expired"))
-        lines.append(f"📊 Excel: {len(rows)} leads — ✅ {done} done · ⏳ {left} left · ⛔ {skipped} skipped")
-        good = [k for k in ("Replied", "Interview", "Offer") if st.get(k)]
+        phone_only = sum(1 for r in q if not str(r.get("HR Email") or "").strip())
+        line = f"📊 <b>{len(rows)} leads</b> · {done} sent · {len(q)} left"
+        if phone_only:
+            line += f" ({phone_only} phone-only)"
+        if skipped:
+            line += f" · {skipped} skipped"
+        if off:
+            line += f" · {len(off)} off-role"
+        lines.append(line)
+        good = [f"{st[k]} {k.lower()}" for k in ("Replied", "Interview", "Offer") if st.get(k)]
         if good:
-            lines.append("🎉 " + ", ".join(f"{st[k]} {k}" for k in good))
-        types = Counter(category(r.get("Role / Opening")) for r in rows if str(r.get("Status") or "") in ("To Send", "Approved", "Sent"))
-        if types:
-            lines.append("🧪 Job types: " + ", ".join(f"{k} {v}" for k, v in types.most_common(6)))
-        fits = Counter(str(r.get("Fit") or "") for r in rows if str(r.get("Status") or "") in ("To Send", "Approved"))
-        if fits:
-            lines.append("🎯 Left by fit: " + ", ".join(f"{k} {v}" for k, v in fits.most_common()))
-        nxt = [r for r in rows if str(r.get("Status") or "") in ("To Send", "Approved")][:3]
-        if nxt:
-            lines.append("⏭️ Next: " + "; ".join(f"{esc(r.get('Role / Opening'))[:45]} @ {esc(r.get('Company'))[:30]}" for r in nxt))
+            lines.append("🎉 " + " · ".join(good))
+        if q:
+            q.sort(key=lambda r: str(r.get("Fit") or "") != "Strong")  # Strong first if the Fit column says so
+            lines.append("⏭ " + BL.join(
+                f"{esc(clip(r.get('Role / Opening'), 34))} @ {esc(clip(r.get('Company'), 22))}" for r in q[:2]))
 
-    # sends today
+    # --- what was sent today: one line for the tally, one for the latest
     sf = os.path.join(ROOT, "outbox", "sent_all.json")
-    sent = json.load(open(sf, encoding="utf-8")) if os.path.exists(sf) else {}
+    sent = read_json(sf, {}) or {}
     todays = [(k, v, local_dt(v.get("at"))) for k, v in sent.items()]
     todays = sorted([t for t in todays if t[2] and t[2].date() == now.date()], key=lambda t: t[2])
     if todays:
-        res = Counter(v.get("result") for _, v, _ in todays)
-        wa = sum(1 for _, v, _ in todays if str(v.get("to", "")).startswith("whatsapp:") and v.get("result") == "SENT")
-        em = res.get("SENT", 0) - wa
-        fail = sum(c for r, c in res.items() if r not in ("SENT", "SKIP_EXISTING"))
-        lines.append(f"📤 Sent today: <b>{em} email · {wa} WhatsApp</b>" + (f" · ❌ {fail} failed" if fail else ""))
-        k, v, t = todays[-1]
+        em = [t for t in todays if not str(t[1].get("to", "")).startswith("whatsapp:")]
+        email_ok = sum(1 for _, v, _ in em if v.get("result") == "SENT")
+        email_bad = len(em) - email_ok
+        if email_bad:
+            warn.append(f"{email_bad} email send(s) failed")
+        last = em[-1] if em else todays[-1]
+        k, v, t = last
         row = by_id.get(k.replace("-WA", ""))
-        what = f"{esc(row.get('Role / Opening'))[:50]} @ {esc(row.get('Company'))[:35]}" if row else esc(v.get("to"))
-        active = (now - t).total_seconds() < 15 * 60
-        lines.append(f"{'▶️ Now' if active else '🕘 Last'}: {what} — {esc(v.get('result'))} at {t:%H:%M}")
-    else:
-        lines.append("📤 Sent today: none yet")
+        what = (f"{esc(clip(row.get('Role / Opening'), 34))} @ {esc(clip(row.get('Company'), 22))}"
+                if row else esc(str(v.get("to"))[:40]))
+        state = {"SENT": "sent", "ERROR": "failed", "NOT_ON_WA": "no WhatsApp"}.get(str(v.get("result")), str(v.get("result")).lower())
+        head = "▶ " if (now - t).total_seconds() < 15 * 60 else "🕘"
+        lines.append(f"{head} {t:%H:%M} {what} — {state}")
 
-    # open items for the user
+    # --- anything wrong, in one line
+    need = 0
     for f in glob.glob(os.path.join(ROOT, "NEEDS_*.md")):
-        open_items = [l for l in open(f, encoding="utf-8") if re.match(r"\s*[-*] \[ \]", l)]
-        if open_items:
-            lines.append(f"🙋 Waiting on you: {len(open_items)} item(s) in {os.path.basename(f)}")
+        with open(f, encoding="utf-8") as fh:
+            need += sum(1 for l in fh if re.match(r"\s*[-*] \[ \]", l))
+    if need:
+        lines.append(f"🙋 {need} item(s) waiting on you")
+    if warn:
+        lines.append("⚠ " + " · ".join(warn))
 
     fp = hashlib.sha1("\n".join(lines[1:]).encode()).hexdigest()
     return "\n".join(lines), fp
@@ -183,11 +248,16 @@ def build_status():
 # ---------------------------------------------------------------- commands
 def once(always=False):
     text, fp = build_status()
-    st = json.load(open(STATE_F, encoding="utf-8")) if os.path.exists(STATE_F) else {}
+    try:
+        st = read_json(STATE_F, {}) or {}
+    except ValueError:
+        st = {}
     now = datetime.datetime.now()
-    if fp != st.get("fp"):
+    changed = local_dt(st.get("changed"))
+    if fp != st.get("fp") or changed is None:  # new content, or an empty/old state file without a timestamp
         st.update(fp=fp, changed=now.isoformat(timespec="seconds"), idle_sent=False)
-    idle_for = (now - datetime.datetime.fromisoformat(st["changed"])).total_seconds() / 60
+        changed = now
+    idle_for = (now - changed).total_seconds() / 60
     if not always and idle_for >= IDLE_MIN:
         if not st.get("idle_sent"):
             send(text + f"\n\n💤 Nothing has moved for {int(idle_for)} min. Pausing pings until something changes.")
@@ -198,7 +268,7 @@ def once(always=False):
     else:
         send(text)
         print(text)
-    json.dump(st, open(STATE_F, "w", encoding="utf-8"))
+    atomic_json(STATE_F, st)
 
 
 def store_token(t):
@@ -243,7 +313,7 @@ def setup():
         sys.exit("no messages yet - open your bot in Telegram, press Start (or send any message), then run --setup again")
     cid, chat = list(chats.items())[-1]
     os.makedirs(os.path.dirname(CFG_F), exist_ok=True)
-    json.dump({"chat_id": cid}, open(CFG_F, "w", encoding="utf-8"))
+    atomic_json(CFG_F, {"chat_id": cid})
     print(f"saved chat id for {chat.get('first_name') or chat.get('title')} -> {CFG_F}")
     send("✅ ResumeWorkstation connected. You'll get progress here every 10 minutes while work is running.")
 

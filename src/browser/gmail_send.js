@@ -4,17 +4,16 @@ const L = require('./lib');
 
 // Usage: node gmail_send.js <manifest.json>   (or M=<manifest.json> node gmail_send.js)
 // manifest: [{id, to, subject, file (body .txt, relative to repo root), attach (pdf, relative to repo root)}]
-// Every send is recorded in outbox/sent_all.json, the shared duplicate guard. An id or address already SENT is skipped.
+// Every send is recorded in outbox/sent_all.json, the shared duplicate guard (src/browser/guard.js). It is re-read
+// before each send and each result is merged in under a lock, so wa_batch.js can run at the same time without either
+// sender overwriting the other's records. An id already SENT, or an address already contacted, is skipped.
+const G = require('./guard');
 const ROOT = path.resolve(__dirname, '..', '..');
 const MANF = process.argv[2] || process.env.M;
 if (!MANF) { console.error('usage: node gmail_send.js <manifest.json>'); process.exit(2); }
 const MAN = JSON.parse(fs.readFileSync(path.resolve(MANF), 'utf8'));
-// Resolved from the repo root, never the cwd: an empty guard is what caused the 23 Nov duplicates.
-const SENTF = path.join(ROOT, 'outbox', 'sent_all.json');
-if (!fs.existsSync(SENTF)) { console.error('ABORT: duplicate guard missing at ' + SENTF); process.exit(2); }
-let sent = JSON.parse(fs.readFileSync(SENTF, 'utf8'));
+G.requireGuard();  // resolved from the repo root, never the cwd: an empty guard caused the 23 Nov duplicates
 const SHOTS = path.join(__dirname, 'shots'); fs.mkdirSync(SHOTS, { recursive: true });
-const sentAddrs = new Set(Object.values(sent).filter(v => v.result === 'SENT').map(v => String(v.to || '').toLowerCase()).filter(Boolean));
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const rand = (a, b) => a + Math.floor(Math.random() * (b - a));
 
@@ -63,6 +62,32 @@ async function setTo(page, addr) {
   return 'FAILED';
 }
 
+// The open compose window: the nearest ancestor of the message body that also holds the subject box. The inbox, an
+// open thread or an older draft can all show ".pdf" text, so the attachment check and the Send click are scoped here.
+async function composeState(page, fileName) {
+  return await page.evaluate((fileName) => {
+    const body = document.querySelector('div[aria-label="Message Body"]');
+    let box = body && body.parentElement;
+    while (box && !box.querySelector('input[name="subjectbox"]')) box = box.parentElement;
+    if (!box) return { found: false };
+    const t = (box.innerText || '').toLowerCase();
+    const probe = fileName.toLowerCase().slice(0, 24);  // a long name may be cut short in the attachment chip
+    return { found: true, hasFile: t.includes(probe), busy: /uploading|attaching/.test(t) };
+  }, fileName);
+}
+
+async function clickSendInCompose(page) {
+  return await page.evaluate(() => {
+    const body = document.querySelector('div[aria-label="Message Body"]');
+    let box = body && body.parentElement;
+    while (box && !box.querySelector('input[name="subjectbox"]')) box = box.parentElement;
+    if (!box) return false;
+    const b = [...box.querySelectorAll('div[role="button"]')].find(e => /^send\b/i.test(e.getAttribute('aria-label') || ''));
+    if (b) { b.click(); return true; }
+    return false;
+  });
+}
+
 async function fillBody(page, text) {
   const lines = text.split('\n');
   for (let i = 0; i < lines.length; i++) {
@@ -77,8 +102,9 @@ async function fillBody(page, text) {
   await page.waitForTimeout(6000);
 
   for (const d of MAN) {
-    if (sent[d.id] && sent[d.id].result === 'SENT') { console.log(`[${d.id}] already sent`); continue; }
-    if (sentAddrs.has(String(d.to).toLowerCase())) { console.log(`[${d.id}] address already emailed - skipping`); continue; }
+    const seen = G.alreadyContacted(d.id, d.to);  // fresh read: another sender may have written since the last item
+    if (seen === 'id') { console.log(`[${d.id}] already sent`); continue; }
+    if (seen === 'address') { console.log(`[${d.id}] address already contacted - skipping`); continue; }
     let body = fs.readFileSync(path.join(ROOT, d.file), 'utf8').trim();
     const sm = body.match(/^Subject:[ \t]*(.*)\r?\n+/i);   // body files may carry their subject on line 1
     if (sm) { if (!d.subject) d.subject = sm[1].trim(); body = body.slice(sm[0].length).trim(); }
@@ -106,13 +132,12 @@ async function fillBody(page, text) {
 
           const fi = await page.$('input[type=file]');
           await fi.setInputFiles(att);
+          const attName = path.basename(att);
           let attOk = false;
           for (let i = 0; i < 30; i++) {
             await page.waitForTimeout(900);
-            attOk = await page.evaluate(() => {
-              const t = document.body.innerText;
-              return /\.pdf/i.test(t) && !/Uploading|Attaching/i.test(t);
-            });
+            const st = await composeState(page, attName);  // this file, in this compose window, upload finished
+            attOk = st.found && st.hasFile && !st.busy;
             if (attOk) break;
           }
           if (!attOk) {
@@ -120,11 +145,7 @@ async function fillBody(page, text) {
             console.log(`[${d.id}] ABORT attachment`);
             await page.keyboard.press('Escape'); await page.waitForTimeout(1200);
           } else {
-            await page.evaluate(() => {
-              const b = [...document.querySelectorAll('div[role="button"]')]
-                .find(e => /^send\b/i.test(e.getAttribute('aria-label') || ''));
-              if (b) b.click();
-            });
+            await clickSendInCompose(page);
             await page.waitForTimeout(5000);
             if (await page.$('div[aria-label="Message Body"]')) {
               await page.keyboard.press('Control+Enter');
@@ -144,12 +165,12 @@ async function fillBody(page, text) {
       await page.keyboard.press('Escape').catch(() => {});
       await page.waitForTimeout(1500);
     }
-    sent[d.id] = rec;
-    fs.writeFileSync(SENTF, JSON.stringify(sent, null, 1));
+    G.record(d.id, rec);  // locked read-merge-write with an atomic rename
     if (rec.result !== 'SENT') { await page.goto('https://mail.google.com/mail/u/0/#inbox', { waitUntil: 'load' }).catch(() => {}); await page.waitForTimeout(3000); }
     await sleep(rand(8000, 14000));
   }
 
+  const sent = G.read();
   const tally = Object.values(sent).reduce((a, r) => (a[r.result] = (a[r.result] || 0) + 1, a), {});
   console.log('\nTALLY', JSON.stringify(tally));
   Object.entries(sent).forEach(([k, v]) => { if (v.result !== 'SENT') console.log('  pending:', k, v.result, v.note); });

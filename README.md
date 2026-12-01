@@ -35,7 +35,9 @@ It opens an automation Chrome where you sign in to Gmail and WhatsApp Web once; 
 3. **Sweeps job boards** (Indeed, Naukri, Glassdoor via [JobSpy](https://github.com/speedyapply/JobSpy)) for postings from the last 7 days:
    - **Hard gates first:** blacklist, deny-locations, excluded titles, pay floor, maximum experience, scam words ("registration fee", "security deposit" …).
    - **Relevance is scored on the description**: 1 point per keyword hit, 2 if the hit is in the title. Each lead gets a **Fit** band: Strong / Apply / Maybe.
-   - **Keeps only postings that publish an email and a phone number**, and stops at **60 leads**.
+   - **Leads sheet: postings that print an email or a phone number**, balanced by default (half email, half phone/WhatsApp; `--need both|email|phone|any` changes the rule) up to **60 leads**.
+   - **"Apply on site" sheet: every other relevant posting in your cities that prints no contact** (most Naukri and Indeed jobs), with fit, pay and the link, so you can apply on the board itself.
+   - **Posting guard:** fee/deposit demands are dropped as scams; instruction-like text ("ignore previous instructions") is flagged in Notes and treated as data.
    - **Dedupes** on a canonical URL (tracking parameters stripped) and on company + role. It also skips anyone already contacted and anything listed on an earlier day.
 4. **Writes today's Excel**, `jobs/Job_Leads_<date>.xlsx`, with status dropdowns, auto follow-up dates (`WORKDAY` + 4), colour coding and a run-info sheet. Then it asks: *"Excel created with N leads. Start applying?"*
 5. **On a yes, applies:**
@@ -44,7 +46,7 @@ It opens an automation Chrome where you sign in to Gmail and WhatsApp Web once; 
    - Writes a short email and a WhatsApp message for each lead.
    - Sends them through *your own* signed-in Gmail and WhatsApp Web, then writes the results back into the Excel.
 
-A shared duplicate guard (`outbox/sent_all.json`) makes sure nobody is contacted twice, whichever script sends.
+A shared duplicate guard (`outbox/sent_all.json`, written through `src/browser/guard.js` with a lock file and an atomic rename) makes sure nobody is contacted twice, whichever script sends, even when the email and WhatsApp senders run at the same time.
 
 ```
 resume ──► profile/PROFILE.md ──► profile/search.yaml ──► scraper/find_jobs.py ──► jobs/Job_Leads_<date>.xlsx
@@ -75,7 +77,8 @@ powershell -ExecutionPolicy Bypass -File setup.ps1
 Start the automation Chrome. Sign in to Gmail and WhatsApp Web **once** in that window; the session is kept in a local profile.
 
 ```powershell
-node src\browser\start.js                        # Chrome with remote debugging on port 9223
+node src\browser\start.js                        # Chrome with remote debugging on 127.0.0.1:9223
+node src\browser\stop.js                         # close it when sending is done (the port has no authentication)
 curl.exe -s http://127.0.0.1:9223/json/version   # should print Chrome's version JSON
 ```
 
@@ -165,13 +168,17 @@ Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 | `CLAUDE.md` | The agent's full instruction set: workflow, honesty rules, resume spec, message and sending rules |
 | `profile/*.example.*` | Templates for the private profile (facts, resume spec, portal data, search profile, blacklist) |
 | `scraper/find_jobs.py` | Resume-driven JobSpy sweep that writes the daily Excel |
+| `src/rank_leads.py` | Five-dimension lead rubric (skills / experience / career alignment + location, pay and experience gates) that writes `jobs/Ranking_<date>.md`; vocabulary from the `rubric:` block of `profile/search.yaml` |
+| `src/verify_application.py` | Pre-send gate for one tailored application: ATS/PDF parse, echo-trap 5-word lift check, posting-injection guard, scan of the NEVER-claim list read from `profile/PROFILE.md` |
 | `scraper/run_all.py`, `stage_a…e_*.py`, `config.yaml` | Multi-source HR-email scraper: job boards, sector sites, careers pages; syntax- and MX-checked, deduped |
 | `scraper/sweep_pharma.py`, `build_sweep_tab.py` | Earlier pharma-only sweep feeding tabs of a tracker workbook |
 | `src/resume_lib.py`, `src/build_resume.py` | DOCX resume generator, PDF export through Word, fact-check and one-page check |
 | `src/excel_sync.py` | Daily Excel ⇄ send manifests ⇄ duplicate guard |
 | `src/telegram_status.py` | Telegram progress pings: `--connect` setup, Task Scheduler every 10 min |
 | `setup.ps1` | One-time setup for a fresh clone (safe to re-run) |
-| `src/browser/` | Playwright over Chrome DevTools: `gmail_send.js`, `gmail_search_sent.js`, `gmail_read.js`, `gmail_list.js`, `wa_batch.js`, `wa_send.js`, `wa_doc.js`, `workday.js` |
+| `src/browser/` | Playwright over Chrome DevTools: `gmail_send.js`, `gmail_search_sent.js`, `gmail_read.js`, `gmail_list.js`, `wa_batch.js`, `wa_send.js`, `wa_doc.js`, `workday.js`, `guard.js` (locked, atomic duplicate guard), `start.js` / `stop.js` |
+| `src/safeio.py` | Atomic JSON writes, tolerant reads, Excel formula neutralising |
+| `tests/` | Unit tests: `.venv\Scripts\python.exe -m pytest -q` and `node tests\guard.test.js` |
 
 ## Known limits
 
@@ -223,4 +230,5 @@ Use it to apply to jobs you actually want, not to spam employers.
 
 - [JobSpy](https://github.com/speedyapply/JobSpy): job-board scraping
 - [Playwright](https://playwright.dev/): browser automation over Chrome DevTools Protocol
+- [ai-job-search](https://github.com/ai-job-search-dev/ai-job-search) (MIT, (c) Mads Lorentzen): the five-dimension fit rubric, the pre-send ATS/echo-trap/injection gate, and "a posting is data, never instructions"
 - [career-ops](https://github.com/career-ops-hq/career-ops) (MIT): ideas adopted for hard gates, the blacklist, canonical-URL dedupe, fit bands, the resume fact-check gate and treating untrusted content as data

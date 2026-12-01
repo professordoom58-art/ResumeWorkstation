@@ -1,15 +1,17 @@
 // node wa_send.js <phone-intl-digits> <msg.txt> <file.pdf>
-const fs=require('fs'),path=require('path'),L=require('./lib');
+const fs=require('fs'),path=require('path'),L=require('./lib'),G=require('./guard');
 const [phone,msgf,pdf]=process.argv.slice(2);
 const msg=fs.readFileSync(msgf,'utf8').trim();
+G.requireGuard();
+if (G.alreadyContacted('', 'whatsapp:+' + phone)) { console.log('ABORT: already contacted in sent_all.json'); process.exit(0); }
 (async()=>{const{browser}=await L.attach();const ctx=browser.contexts()[0];
 let page=ctx.pages().find(p=>p.url().includes('web.whatsapp.com'))||await ctx.newPage();
 await page.bringToFront();
 await page.goto('https://web.whatsapp.com/send?phone='+phone,{waitUntil:'load',timeout:90000});
 let box=null;for(let i=0;i<80&&!box;i++){await page.waitForTimeout(1500);box=await page.$('footer div[contenteditable="true"]');}
 if(!box){console.log('NO CHAT');return L.done();}
-const before=await page.$$eval('#main div.message-out',e=>e.length);
-if(before>0){console.log('ABORT: chat already has',before,'outgoing messages');return L.done();}
+const before=await page.$$eval('#main div.message-in, #main div.message-out, #main [data-pre-plain-text]',e=>e.length);
+if(before>0){console.log('ABORT: chat already has',before,'message(s)');return L.done();}
 await box.click();
 const lines=msg.split('\n');
 for(let i=0;i<lines.length;i++){ if(lines[i]) await page.keyboard.insertText(lines[i]); if(i<lines.length-1) await page.keyboard.press('Shift+Enter'); }
