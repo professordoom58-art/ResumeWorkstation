@@ -162,7 +162,9 @@ It reads `outbox/sent_all.json`, so a dropped row that was already contacted say
 Known limits: Naukri gives JobSpy no description, so Naukri rows are scored on the title alone and rarely carry
 contacts — they now land on "Apply on site" instead of being dropped. Indeed often reports only a state code
 ("HR, India"), so the searched city is shown in brackets. If the leads sheet comes up short, widen
-`search_terms`/`locations`, lower `min_match`, or rerun with `--need any`. Say which you chose and why.
+`search_terms`/`locations`, lower `min_match`, or rerun with `--need all` (counts email, phone, and website postings
+toward `target`) / `--need any`. Enable `linkedin_chrome_posts: true` in `profile/search.yaml` to also pull
+recruiter-contact LinkedIn posts via `scraper/linkedin_chrome_posts.py`. Say which you chose and why.
 
 Then rank, then show the user a short table of the top leads (company, role, location, fit, email, phone):
 ```
@@ -206,19 +208,23 @@ For each row whose Status is `To Send` (or `Approved`):
 3. **Write the messages** in `outbox/<date>/`: `<ID>.txt` (line 1 `Subject: …`, then the body) and
    `<ID>_whatsapp.txt` (shape in §4).
 4. **Build manifests**: `.venv/Scripts/python.exe src/excel_sync.py manifest`
-5. **Send** (Chrome must be running; see §5):
+5. **Send / Apply** (Chrome must be running; see §5):
    `node src/browser/gmail_send.js outbox/<date>/manifest_email.json`
    `node src/browser/wa_batch.js outbox/<date>/manifest_whatsapp.json`
-   (both may run at once: the guard is locked and written atomically). Close Chrome afterwards: `node src/browser/stop.js`.
-6. **Record**: run `.venv/Scripts/python.exe src/excel_sync.py sync`, add the run to `application_log.md`, and verify
-   a few at random with `node src/browser/gmail_search_sent.js outbox/<date>/manifest_email.json`.
+   (both may run at once: the guard is locked and written atomically). For **Apply on site** rows on Indeed/LinkedIn,
+   `node src/browser/indeed_apply.js <url> [--go]` and `node src/browser/li_apply.js <url> [--go]` default to dry-run
+   and, with `--go`, check `guard.js` before submitting and record to `outbox/sent_all.json` (pass `--force` to
+   override). Close Chrome afterwards: `node src/browser/stop.js`.
+6. **Record**: run `.venv/Scripts/python.exe src/excel_sync.py sync` (updates both `Leads` Status/Date Sent and
+   `Apply on site` `Applied? = Yes`), add the run to `application_log.md`, and verify a few at random with
+   `node src/browser/gmail_search_sent.js outbox/<date>/manifest_email.json`.
 7. **Report** what was sent, skipped and failed (with reasons), and what is in NEEDS_*.md. Then stop.
 
 **Progress pings:** if `profile/telegram.json` exists, a scheduled task (`src/telegram_status.py --once`, every
-10 min) sends the user the sweep progress, the done/left counts, the job types and the current send. Keep it
-accurate by keeping the Excel Status column and `outbox/sent_all.json` current, and write open items for the user
-as `- [ ] ...` lines in NEEDS_*.md so they are counted. The bot token lives only in the `TELEGRAM_BOT_TOKEN` user
-environment variable.
+10 min) sends the user the sweep progress, the done/left counts (for both `Leads` and `Apply on site`), and the
+current send. Keep it accurate by keeping the Excel Status / Applied? columns and `outbox/sent_all.json` current, and
+write open items for the user as `- [ ] ...` lines in NEEDS_*.md so they are counted. The bot token lives only in the
+`TELEGRAM_BOT_TOKEN` user environment variable.
 
 ## 3. Resume specification (every resume)
 

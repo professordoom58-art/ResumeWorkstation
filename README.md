@@ -156,8 +156,9 @@ Pings need the PC on and awake. Errors from scheduled runs go to `jobs\telegram.
 | `title_exclude` | Title regexes always dropped (e.g. customer support, BPO, data entry) |
 | `pay_floor_month` | Drop if the posting's stated maximum pay is below this (pay not stated → kept) |
 | `max_years_asked` | Drop if the posting's minimum experience is above this |
-| `target`, `need_contact` | How many leads to stop at; `both` = email **and** phone required |
+| `target`, `need_contact` | How many leads to stop at; `all` = email, phone, OR website postings; `balanced` = half email, half phone; `both` = email **and** phone |
 | `sites`, `hours_old`, `results_per_query`, `delay_seconds` | JobSpy sources, freshness window, page size, pause between queries |
+| `linkedin_chrome_posts`, `max_scrolls_per_query` | Toggle & scroll cap for the Chrome-based LinkedIn last-7-days Posts scraper |
 
 Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 
@@ -167,16 +168,18 @@ Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 |---|---|
 | `CLAUDE.md` | The agent's full instruction set: workflow, honesty rules, resume spec, message and sending rules |
 | `profile/*.example.*` | Templates for the private profile (facts, resume spec, portal data, search profile, blacklist) |
-| `scraper/find_jobs.py` | Resume-driven JobSpy sweep that writes the daily Excel |
+| `scraper/find_jobs.py` | Resume-driven JobSpy + extra-board sweep that writes the daily Excel and per-board drop funnel |
+| `scraper/linkedin_chrome_posts.py` | Chrome-based LinkedIn last-7-days Posts (and optional Jobs) scraper for recruiter emails/phones |
+| `src/role_rules.py`, `src/experience_rules.py` | Licence-scoped location rules and PV/regulatory experience-gap exemptions |
 | `src/rank_leads.py` | Five-dimension lead rubric (skills / experience / career alignment + location, pay and experience gates) that writes `jobs/Ranking_<date>.md`; vocabulary from the `rubric:` block of `profile/search.yaml` |
 | `src/verify_application.py` | Pre-send gate for one tailored application: ATS/PDF parse, echo-trap 5-word lift check, posting-injection guard, scan of the NEVER-claim list read from `profile/PROFILE.md` |
 | `scraper/run_all.py`, `stage_a…e_*.py`, `config.yaml` | Multi-source HR-email scraper: job boards, sector sites, careers pages; syntax- and MX-checked, deduped |
 | `scraper/sweep_pharma.py`, `build_sweep_tab.py` | Earlier pharma-only sweep feeding tabs of a tracker workbook |
 | `src/resume_lib.py`, `src/build_resume.py` | DOCX resume generator, PDF export through Word, fact-check and one-page check |
-| `src/excel_sync.py` | Daily Excel ⇄ send manifests ⇄ duplicate guard |
-| `src/telegram_status.py` | Telegram progress pings: `--connect` setup, Task Scheduler every 10 min |
+| `src/excel_sync.py` | Daily Excel (`Leads` + `Apply on site`) ⇄ send manifests ⇄ duplicate guard |
+| `src/telegram_status.py` | Telegram progress pings (`Leads` + `Apply on site`): `--connect` setup, Task Scheduler every 10 min |
 | `setup.ps1` | One-time setup for a fresh clone (safe to re-run) |
-| `src/browser/` | Playwright over Chrome DevTools: `gmail_send.js`, `gmail_search_sent.js`, `gmail_read.js`, `gmail_list.js`, `wa_batch.js`, `wa_send.js`, `wa_doc.js`, `workday.js`, `guard.js` (locked, atomic duplicate guard), `start.js` / `stop.js` |
+| `src/browser/` | Playwright over Chrome DevTools: `gmail_send.js`, `gmail_search_sent.js`, `gmail_read.js`, `gmail_list.js`, `wa_batch.js`, `wa_send.js`, `wa_doc.js`, `workday.js`, `indeed_apply.js`, `li_apply.js`, `guard.js` (locked, atomic duplicate guard), `start.js` / `stop.js` |
 | `src/safeio.py` | Atomic JSON writes, tolerant reads, Excel formula neutralising |
 | `tests/` | Unit tests: `.venv\Scripts\python.exe -m pytest -q` and `node tests\guard.test.js` |
 
