@@ -69,8 +69,8 @@ def test_post_age_days_reads_the_linkedin_header():
     assert LCP.post_age_days("no age printed here") is None
 
 
-def test_jobs_url_uses_the_20_day_window():
-    # owner rule 1 Dec 2026: 20 days from today, taken from hours_old (480)
-    url = LCP.JOBS_URL.format(query="pharmacovigilance", hours=480 * 3600)
-    assert url.endswith("f_TPR=r1728000")
+def test_jobs_url_uses_the_15_day_window():
+    # owner rule 5 Dec 2026: 15 days from today, taken from hours_old (360)
+    url = LCP.JOBS_URL.format(query="pharmacovigilance", hours=360 * 3600)
+    assert url.endswith("f_TPR=r1296000")
     assert "past-month" in LCP.POSTS_URL

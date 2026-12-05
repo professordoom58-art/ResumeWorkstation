@@ -1,5 +1,5 @@
 ﻿# -*- coding: utf-8 -*-
-"""Chrome-based LinkedIn Pharma Lead Scraper (posts up to linkedin_post_days old, default 20) + optional Jobs.
+"""Chrome-based LinkedIn Pharma Lead Scraper (posts up to linkedin_post_days old, default 15) + optional Jobs.
 
 Connects to an existing Chrome remote-debugging session (CDP ports 9222 / 9223) or launches a
 persistent Chrome user-data-dir so you only sign in once and no password is ever stored in code.
@@ -31,9 +31,9 @@ POSTS_URL = (
     "?keywords={query}&datePosted=%22past-month%22&sortBy=%22date_posted%22&origin=FACETED_SEARCH"
 )
 JOBS_URL = "https://www.linkedin.com/jobs/search/?keywords={query}&location=India&f_TPR=r{hours}"
-# LinkedIn's own time buckets are 24 h / past week / past month - it has no "20 days" bucket. The sweep asks for the
-# month bucket and then drops any post whose header says it is older than `linkedin_post_days` (default 20, owner rule
-# 1 Dec 2026). Jobs take the exact window from `hours_old` in search.yaml.
+# LinkedIn's own time buckets are 24 h / past week / past month - it has no "15 days" bucket. The sweep asks for the
+# month bucket and then drops any post whose header says it is older than `linkedin_post_days` (default 15, owner rule
+# 5 Dec 2026). Jobs take the exact window from `hours_old` in search.yaml.
 POST_AGE = re.compile(r"\b(\d+)\s*(mo|month|months|w|week|weeks|d|day|days|h|hour|hours|m|min|mins)\b", re.I)
 
 
@@ -308,7 +308,7 @@ def _scrape_posts_page(page, query, max_scrolls):
 
 
 def _scrape_jobs_page(page, query, max_scrolls, cfg=None):
-    hours = int((cfg or {}).get("hours_old") or 480)
+    hours = int((cfg or {}).get("hours_old") or 360)
     url = JOBS_URL.format(query=urllib.parse.quote(query), hours=hours * 3600)
     page.goto(url, wait_until="domcontentloaded", timeout=45000)
     time.sleep(random.uniform(3.0, 5.0))
@@ -361,7 +361,7 @@ def scrape_linkedin_posts(cfg=None, include_jobs=False, dump_path=None):
                     stats["login_blocked"] = 1
                     break
                 stats["scanned"] += len(cards)
-                max_age = int(cfg.get("linkedin_post_days") or 20)
+                max_age = int(cfg.get("linkedin_post_days") or 15)
                 for raw in cards:
                     age = post_age_days(raw.get("description"))
                     if age is not None and age > max_age:

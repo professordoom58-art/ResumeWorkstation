@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Shared helpers: config, polite fetching, robots.txt, email + date extraction."""
-import os, re, time, json, datetime, threading, urllib.parse, urllib.robotparser
+import os, re, sys, time, json, datetime, threading, urllib.parse
 from email.utils import parsedate_to_datetime
 from bs4 import BeautifulSoup
 import requests, yaml
@@ -11,12 +11,27 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/157.0 Safari/537.36")
 HEADERS = {"User-Agent": UA, "Accept-Language": "en-IN,en;q=0.9"}
 
+if os.path.join(ROOT, "src") not in sys.path:
+    sys.path.insert(0, os.path.join(ROOT, "src"))
+from robots import Cache as _RobotsCache  # RFC 9309 parser, fails closed (src/robots.py)
+
+_robots_client = _RobotsCache(UA)
+
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
 BAD_LOCAL = {"example", "test", "abc", "xyz", "noreply", "no-reply", "yourname", "email"}
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp")
+# Mailboxes a posting prints that are not a hiring contact: accessibility/accommodation addresses (Indeed and
+# LinkedIn print these on every ad), privacy and DPO addresses, and role mailboxes such as press@ or abuse@.
+# Sending a resume to one of these is worse than not sending: nobody reads it and the account looks like spam.
+# Added 5 Dec 2026 after candidateaccommodation@icf.com and applicantaccommodations@gartner.com were taken as leads.
+NON_RECRUITING_LOCAL_RE = re.compile(
+    r"accommodat|accessib|disabilit"
+    r"|^(?:privacy|dpo|gdpr|dataprotection|data-protection|unsubscribe|postmaster|abuse|webmaster|hostmaster"
+    r"|press|media|investorrelations|investor|ir|legal|complaints|grievance)(?:[._\-+]|$)",
+    re.I,
+)
 
 _last_hit = {}
-_robots = {}
 _lock = threading.Lock()  # find_jobs.py calls robots_ok/polite_get from a worker thread
 
 
@@ -31,27 +46,16 @@ def ensure_out():
 
 
 def robots_ok(url, delay=None):
-    """True if robots.txt allows fetching url. Cached per host."""
-    delay = delay or 3.0
-    parts = urllib.parse.urlsplit(url)
-    base = f"{parts.scheme}://{parts.netloc}"
-    with _lock:
-        got = _robots.get(base)
-    if got is None:
-        rp = urllib.robotparser.RobotFileParser()
-        try:
-            rp.set_url(base + "/robots.txt")
-            rp.read()
-        except Exception:
-            rp = None
-        with _lock:
-            got = _robots.setdefault(base, rp if rp is not None else "unreadable")
-    if got == "unreadable":
-        return True
+    """True if robots.txt allows fetching url (RFC 9309 parser in src/robots.py, cached per host).
+
+    Fails closed: an unreadable or unconfirmed robots.txt blocks the fetch, where urllib.robotparser
+    used to allow it. A site that answers 404 has published no policy, which is permission.
+    """
     try:
-        return got.can_fetch(UA, url)
+        ok, _why = _robots_client.allowed(url, UA)
+        return ok
     except Exception:
-        return True
+        return False
 
 
 def polite_get(url, delay=None, timeout=30):
@@ -90,7 +94,7 @@ def soup(html):
 
 
 def clean_emails(text, mailtos=None):
-    """Unique, normalised emails; drops placeholders, image names, site-own addresses."""
+    """Unique, normalised emails; drops placeholders, image names, site-own addresses and non-hiring mailboxes."""
     found = set()
     for m in EMAIL_RE.finditer(text or ""):
         found.add(m.group(0))
@@ -103,6 +107,8 @@ def clean_emails(text, mailtos=None):
         e = e.lower().strip(".,;:()[]<>'\"")
         local, _, dom = e.partition("@")
         if local in BAD_LOCAL or e.endswith(IMAGE_EXT) or "@2x" in e:
+            continue
+        if NON_RECRUITING_LOCAL_RE.search(local):
             continue
         if any(x in dom for x in ("pharmabharat", "pharmatutor", "hiremr", "example.", "sentry.io", "wixpress")):
             continue

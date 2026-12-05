@@ -189,3 +189,23 @@ def test_need_all_counts_portal_postings_toward_target(monkeypatch, tmp_path):
     rows, stats, portal = F.sweep(cfg, target=2, need="all")
     assert len(rows) == 0 and len(portal) == 2
     assert len(calls) == 2  # stopped early at target=2 instead of running t3
+
+def test_clean_emails_drops_non_hiring_mailboxes():
+    # accessibility/accommodation addresses are printed on every Indeed and LinkedIn ad (5 Dec 2026)
+    assert C.clean_emails('candidateaccommodation@icf.com') == []
+    assert C.clean_emails('applicantaccommodations@gartner.com') == []
+    assert C.clean_emails('accessibility@example.org') == []
+    assert C.clean_emails('privacy@pharma.com') == []
+    assert C.clean_emails('dpo@company.in') == []
+    assert C.clean_emails('unsubscribe@list.com') == []
+    assert C.clean_emails('press@firm.com') == []
+    assert C.clean_emails('ir@company.com') == []
+
+
+def test_clean_emails_keeps_recruiting_mailboxes():
+    for addr in ('career@ddreg.in', 'recruiterlarklab@gmail.com', 'id-hr@igfindia.org',
+                 'myhr@precisionmedicinegrp.com', 'talent.acquisition@sunpharma.com'):
+        assert C.clean_emails(addr) == [addr], addr
+    # 'ir' and 'press' only count as a whole local part, never as a prefix of a name
+    assert C.clean_emails('irfan.hr@company.in') == ['irfan.hr@company.in']
+    assert C.clean_emails('pressjobs@company.in') == ['pressjobs@company.in']

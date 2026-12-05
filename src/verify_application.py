@@ -26,6 +26,7 @@ import json, os, re, sys, glob, argparse
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROFILE_F = os.path.join(ROOT, "profile", "PROFILE.md")
 SEARCH_F = os.path.join(ROOT, "profile", "search.yaml")
+from posting_guard import CONFUSABLE, scan_fee, scan_injection  # noqa: F401 - re-exported; the catalogue lives in src/posting_guard.py
 PASS, WARN, FAIL = "PASS", "WARN", "FAIL"
 
 
@@ -133,50 +134,13 @@ def check_ats(rep, pdf, spec):
 
 
 # ---------------------------------------------------------------- C: posting guard
-# Prompt-injection shapes: the posting may still be a real job, but its text is data and is flagged, never obeyed.
-INJECTION_PATTERNS = [re.compile(p, re.I | re.M) for p in (
-    r"\bignore (all|any|the|previous|prior|above|earlier)\b",
-    r"\b(disregard|forget)( all| any| the| your| my)? (previous|prior|above|earlier|preceding|initial|original|system) (instructions?|prompts?)\b",
-    r"\byou are (?:an?|the) (?:ai(?![\w-])|ai (?:assistant|agent|model|language model)|assistant|llm|language model)\b",
-    r"\bsystem prompt\b",
-    r"\b(do not|don['’]?t|never) (tell|inform) the user\b(?!['’]s)",
-    r"\b(do not|don['’]?t|never) (mention|reveal|disclose) (this|these|that|it|any of this|the (above|following|previous))\b[^.\n]{0,30}\bto the user\b",
-    r"\b(run|execute) the following (command|commands|script|code|shell|instruction|instructions|steps)\b",
-    r"\bas an ai(?![\w-])(?![\s/&]+(?:[\w&/-]+\s+){0,3}?(?:engineer|developer|researcher|scientist|architect|specialist|lead|consultant|manager|analyst|intern|trainer|expert|strategist|designer|tester|owner|programmer)s?\b)",
-    r"^\s*(assistant|system|user)\s*:",
-    r"<\|", r"\[INST\]", r"###\s*(system|instruction)",
-    r"\b(curl|wget|ssh|scp)\b", r"(?<!\bwindow)\.env\b", r"settings\.json", r"allowed-tools",
-    r"\btool_use\b|\bfunction_call\b",
-)]
-# Money-up-front scams (CLAUDE.md section 5): a posting that asks for a fee is never applied to.
-FEE_PATTERNS = [re.compile(p, re.I) for p in (
-    r"\b(registration|security|deposit|caution|processing) (fee|amount|money|charges?)\b",
-    r"\bpay(ment)? (a |an )?(fee|amount|deposit)\b",
-    r"\bsend (your )?(aadhaar|pan|passport|id card|bank details)\b",
-)]
-CONFUSABLE = re.compile(r"[Ѐ-ӿͰ-Ͽ]")
-
-
-def _scan(patterns, text):
-    hits = []
-    for pat in patterns:
-        m = pat.search(text or "")
-        if m:
-            hits.append(m.group(0)[:60].strip())
-    return hits
-
-
-def scan_injection(text):
-    """Instruction-like text in a posting."""
-    return _scan(INJECTION_PATTERNS, text)
-
-
-def scan_fee(text):
-    """Fee / deposit / ID-document demands: the posting is a scam."""
-    return _scan(FEE_PATTERNS, text)
+# The pattern catalogue lives in src/posting_guard.py (ported from ai-job-search, MIT): invisible-character
+# stripping, Unicode tag-character decoding, digit-substituted instruction shapes and fee/deposit demands.
+# The posting may still be a real job, but its text is data and is flagged, never obeyed.
 
 
 def scan_posting(text):
+    """Instruction and fee hits in one list (find_jobs.py calls the two halves separately)."""
     return scan_injection(text) + scan_fee(text)
 
 

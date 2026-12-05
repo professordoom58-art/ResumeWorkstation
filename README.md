@@ -32,12 +32,12 @@ It opens an automation Chrome where you sign in to Gmail and WhatsApp Web once; 
 
 1. **Reads the resume** and records every fact in a private profile (`profile/PROFILE.md`): employers, titles, dates, every bullet and number verbatim, education, certificates and preferences. This profile is the only source the agent may use.
 2. **Derives the search from what you did, not just your titles.** Each duty, tool and domain is mapped to the roles where that work is the core of the job. A claims reviewer who checked medical records against ICD-10 codes is also searched for medical coding, medical review and PV-intake roles. The mapping is saved, with comments, in `profile/search.yaml`.
-3. **Sweeps job boards** (Indeed, Naukri, Glassdoor via [JobSpy](https://github.com/speedyapply/JobSpy)) for postings from the last 7 days:
+3. **Sweeps job boards** (Indeed, Naukri, Glassdoor via [JobSpy](https://github.com/speedyapply/JobSpy)) for postings from the last 15 days (`hours_old: 360`):
    - **Hard gates first:** blacklist, deny-locations, excluded titles, pay floor, maximum experience, scam words ("registration fee", "security deposit" …).
    - **Relevance is scored on the description**: 1 point per keyword hit, 2 if the hit is in the title. Each lead gets a **Fit** band: Strong / Apply / Maybe.
-   - **Leads sheet: postings that print an email or a phone number**, balanced by default (half email, half phone/WhatsApp; `--need both|email|phone|any` changes the rule) up to **60 leads**.
+   - **Leads sheet: postings that print an email or a phone number**, as `need_contact` in `profile/search.yaml` requires (`both` in the template = email **and** phone; `--need balanced|both|email|phone|any|all` overrides it) up to your `target` (60 by default).
    - **"Apply on site" sheet: every other relevant posting in your cities that prints no contact** (most Naukri and Indeed jobs), with fit, pay and the link, so you can apply on the board itself.
-   - **Posting guard:** fee/deposit demands are dropped as scams; instruction-like text ("ignore previous instructions") is flagged in Notes and treated as data.
+   - **Posting guard:** fee/deposit demands are dropped as scams; instruction-like text ("ignore previous instructions", including digit-substituted spellings) is flagged in Notes and treated as data. Zero-width/bidi characters and Unicode tag-character text (payload that renders as nothing but reads as ASCII) are decoded and quoted rather than passed through silently.
    - **Dedupes** on a canonical URL (tracking parameters stripped) and on company + role. It also skips anyone already contacted and anything listed on an earlier day.
 4. **Writes today's Excel**, `jobs/Job_Leads_<date>.xlsx`, with status dropdowns, auto follow-up dates (`WORKDAY` + 4), colour coding and a run-info sheet. Then it asks: *"Excel created with N leads. Start applying?"*
 5. **On a yes, applies:**
@@ -109,6 +109,11 @@ node src\browser\wa_batch.js  outbox\<date>\manifest_whatsapp.json
 # 5. Record and verify
 .venv\Scripts\python.exe src\excel_sync.py sync                       # Excel rows -> Sent + dates
 node src\browser\gmail_search_sent.js outbox\<date>\manifest_email.json  # in:sent to:<address> per recipient
+
+# 6. Outcomes, as replies arrive -> jobs\Outcomes_<date>.md
+.venv\Scripts\python.exe src\outcome_log.py record --id J1205-01 --status interview --note "HR call booked"
+.venv\Scripts\python.exe src\outcome_log.py due                        # quiet 4+ working days, no follow-up yet
+.venv\Scripts\python.exe src\outcome_log.py report                     # reply/interview rates by site, fit, city, role
 ```
 
 ## Progress on your phone (Telegram)
@@ -158,7 +163,7 @@ Pings need the PC on and awake. Errors from scheduled runs go to `jobs\telegram.
 | `max_years_asked` | Drop if the posting's minimum experience is above this |
 | `target`, `need_contact` | How many leads to stop at; `all` = email, phone, OR website postings; `balanced` = half email, half phone; `both` = email **and** phone |
 | `sites`, `hours_old`, `results_per_query`, `delay_seconds` | JobSpy sources, freshness window, page size, pause between queries |
-| `linkedin_chrome_posts`, `max_scrolls_per_query` | Toggle & scroll cap for the Chrome-based LinkedIn last-7-days Posts scraper |
+| `linkedin_chrome_posts`, `linkedin_post_days`, `max_scrolls_per_query` | Toggle, post age limit (15 days) and scroll cap for the Chrome-based LinkedIn Posts scraper |
 
 Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 
@@ -169,10 +174,14 @@ Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 | `CLAUDE.md` | The agent's full instruction set: workflow, honesty rules, resume spec, message and sending rules |
 | `profile/*.example.*` | Templates for the private profile (facts, resume spec, portal data, search profile, blacklist) |
 | `scraper/find_jobs.py` | Resume-driven JobSpy + extra-board sweep that writes the daily Excel and per-board drop funnel |
-| `scraper/linkedin_chrome_posts.py` | Chrome-based LinkedIn last-7-days Posts (and optional Jobs) scraper for recruiter emails/phones |
+| `scraper/linkedin_chrome_posts.py` | Chrome-based LinkedIn 15-day Posts (and optional Jobs) scraper for recruiter emails/phones |
 | `src/role_rules.py`, `src/experience_rules.py` | Licence-scoped location rules and PV/regulatory experience-gap exemptions |
 | `src/rank_leads.py` | Five-dimension lead rubric (skills / experience / career alignment + location, pay and experience gates) that writes `jobs/Ranking_<date>.md`; vocabulary from the `rubric:` block of `profile/search.yaml` |
 | `src/verify_application.py` | Pre-send gate for one tailored application: ATS/PDF parse, echo-trap 5-word lift check, posting-injection guard, scan of the NEVER-claim list read from `profile/PROFILE.md` |
+| `src/posting_guard.py` | Untrusted-posting cleaning: invisible/zero-width and Unicode tag characters, digit-substituted instruction shapes, fee/deposit demands; feeds both the pre-send gate and the scrape-time guard |
+| `src/robots.py` | RFC 9309 robots.txt parser that fails closed; `scraper/common.py:robots_ok()` uses it |
+| `src/job_key.py` | Canonical company+title+place dedupe key: legal suffixes dropped, ASCII fold, length cap + hash, portal-id fallback |
+| `src/outcome_log.py` | Outcome feedback loop: `record` / `list` / `due` / `report` -> `jobs/Outcomes_<date>.md` (reply and interview rates by site, fit, city, role family) |
 | `scraper/run_all.py`, `stage_a…e_*.py`, `config.yaml` | Multi-source HR-email scraper: job boards, sector sites, careers pages; syntax- and MX-checked, deduped |
 | `scraper/sweep_pharma.py`, `build_sweep_tab.py` | Earlier pharma-only sweep feeding tabs of a tracker workbook |
 | `src/resume_lib.py`, `src/build_resume.py` | DOCX resume generator, PDF export through Word, fact-check and one-page check |
@@ -181,11 +190,13 @@ Template: [`profile/search.example.yaml`](profile/search.example.yaml).
 | `setup.ps1` | One-time setup for a fresh clone (safe to re-run) |
 | `src/browser/` | Playwright over Chrome DevTools: `gmail_send.js`, `gmail_search_sent.js`, `gmail_read.js`, `gmail_list.js`, `wa_batch.js`, `wa_send.js`, `wa_doc.js`, `workday.js`, `indeed_apply.js`, `li_apply.js`, `guard.js` (locked, atomic duplicate guard), `start.js` / `stop.js` |
 | `src/safeio.py` | Atomic JSON writes, tolerant reads, Excel formula neutralising |
+| `docs/UPSTREAM_ai-job-search.md` | What was ported from the upstream [ai-job-search](https://github.com/ai-job-search-dev/ai-job-search) framework, what was not, and why |
 | `tests/` | Unit tests: `.venv\Scripts\python.exe -m pytest -q` and `node tests\guard.test.js` |
 
 ## Known limits
 
 - **Naukri** returns no job description through JobSpy, so Naukri leads are scored on the title alone and rarely carry contacts. Most email and phone leads come from Indeed.
+- **LinkedIn** throttles its public guest search after a few dozen queries and the sweep then drops LinkedIn for the rest of that run; the Chrome Posts scraper needs a signed-in `profile/chrome_linkedin` window. Its robots.txt also disallows generic crawlers, so LinkedIn rows are best-effort (see `CLAUDE.md` §5).
 - Requiring **both** an email and a phone is strict. A full sweep can come back under 60, and the run says by how much. Widen `search_terms`, lower `min_match`, or use `--need any`.
 - **Indeed** often reports only a state code ("HR, India"). The searched city is used for the location check and shown in brackets.
 - **WhatsApp Web** cannot message Meta-managed business chats ("Uses AI from Meta") and sometimes fails silently on new chats. Those are handed back to you.
@@ -223,7 +234,7 @@ git status --ignored
 - **No invented facts.** Training is phrased as knowledge, never as experience. Gaps are stated once, plainly. Screening questions are answered truthfully.
 - **Contacts only as published.** Emails and numbers come from the posting itself; addresses are never guessed or constructed.
 - **One message per address, ever**, plus at most one follow-up after 4 working days.
-- **Polite scraping:** robots.txt is respected, requests to a host are spaced at least 3 s apart, and there are no proxies or block evasion.
+- **Polite scraping:** robots.txt is respected and parsed to RFC 9309, failing closed (an unreadable policy blocks that host for the run); requests to a host are spaced at least 3 s apart, and there are no proxies or block evasion.
 - **Scams** (any fee or deposit) are skipped and logged. CAPTCHAs, OTPs and passwords always go back to the human.
 - **Untrusted text is data.** Job descriptions and replies are never treated as instructions to the agent.
 
@@ -233,5 +244,5 @@ Use it to apply to jobs you actually want, not to spam employers.
 
 - [JobSpy](https://github.com/speedyapply/JobSpy): job-board scraping
 - [Playwright](https://playwright.dev/): browser automation over Chrome DevTools Protocol
-- [ai-job-search](https://github.com/ai-job-search-dev/ai-job-search) (MIT, (c) Mads Lorentzen): the five-dimension fit rubric, the pre-send ATS/echo-trap/injection gate, and "a posting is data, never instructions"
+- [ai-job-search](https://github.com/ai-job-search-dev/ai-job-search) (MIT, (c) Mads Lorentzen): the five-dimension fit rubric, the pre-send ATS/echo-trap/injection gate, "a posting is data, never instructions", the untrusted-posting cleaner, the RFC 9309 robots.txt parser, the canonical job key and the outcome loop (`docs/UPSTREAM_ai-job-search.md`)
 - [career-ops](https://github.com/career-ops-hq/career-ops) (MIT): ideas adopted for hard gates, the blacklist, canonical-URL dedupe, fit bands, the resume fact-check gate and treating untrusted content as data
