@@ -53,6 +53,23 @@ background check and kills the offer, so accuracy is never traded for volume.
   drug safety, QA/QC, regulatory, clinical research, medical coding/writing) are **not** restricted by this rule.
   Enforced in code by `src/role_rules.py` from `role_location_rules` in `profile/search.yaml`; a pharmacist posting in
   Delhi, Noida, Ghaziabad, Chandigarh, Mohali or Zirakpur is dropped with reason `location_role`.
+- **Experience-gap rule (owner, 1 Dec 2026):** a pharmacovigilance, PV, drug-safety or regulatory posting is applied to
+  **regardless of the years it asks** ("even if job shows 1-2 years ... reply regardless"). It is never dropped at sweep
+  time and never vetoed by the experience cap; state the gap once, plainly, in the message. Everything else keeps
+  `max_years_asked` (3). Enforced by `src/experience_rules.py` from `experience_exempt_roles` in
+  `profile/search.yaml`; kept rows say `experience gap accepted` in Notes and the ranking gate reads `FLAG`.
+- **Search window (owner, 1 Dec 2026): 20 days** of postings from today - `hours_old: 480` in
+  `profile/search.yaml`. LinkedIn's own buckets are 24 h / past week / past month, so the post scraper asks for
+  `past-month` and then drops anything older than `linkedin_post_days: 20`; the LinkedIn Jobs URL takes the exact
+  window from `hours_old`.
+- **International pass (owner, 1 Dec 2026: "broaden search for international jobs too").** The `international:` block
+  in `profile/search.yaml` adds country sites (Indeed on the local domain via `country_indeed`, LinkedIn, Glassdoor)
+  for Dubai, Abu Dhabi, Riyadh, Doha, Muscat, London, Berlin, Amsterdam, Toronto and Boston. Same gates, same
+  workbook; India-only sources (Naukri, Internshala, Shine, Freshersworld) are skipped, the rupee `pay_floor_month` is
+  not applied abroad, and every row's Notes say "International posting (...): confirm visa sponsorship / right to work
+  before applying". The licence rule still drops pharmacist/pharmacy rows outside Haryana, so only desk roles travel.
+  Run it as its own process with `find_jobs.py --append --only intl` (250 India queries take ~35 min; the 80
+  international ones ~12). Never run two sweeps at once - they share today's workbook and `progress.json`.
 - **Never message anyone who already has a conversation (owner, 27 Nov 2026).** If a WhatsApp chat with that number
   already exists - one message, a year old, either direction - the lead is closed, never re-messaged. `sent_all.json`
   only knows what this system sent, so open the chat itself before a first message. A number that appears twice in two

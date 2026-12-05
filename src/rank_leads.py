@@ -12,6 +12,8 @@ Dimensions (0-100 each), weighted 0.35 / 0.30 / 0.35:
   2 Experience      years the posting asks for, against the profile's "Total experience" line
   3 Career align    target-role vocabulary vs the applicant's excluded roles
 Gates (veto, reported separately): location (allow/deny list in profile/search.yaml), pay floor, experience cap.
+One exception, owner rule 1 Dec 2026: a pharmacovigilance / drug-safety / regulatory posting is never vetoed by the
+experience cap (src/experience_rules.py) - it is applied to regardless of the years asked, and the gate says FLAG.
 
 The vocabulary is the applicant's, not the code's: it is read from the `rubric:` block of profile/search.yaml
 (skills_strong, skills_knowledge, skills_none, target_roles, off_target, degree_match, degree_other; see
@@ -25,6 +27,7 @@ import yaml
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from safeio import read_json, read_text, atomic_text  # noqa: E402
+import experience_rules as XR  # noqa: E402
 
 
 class Rubric:
@@ -91,7 +94,7 @@ def tech_score(row, R):
     return score, why[:6], flags[:4]
 
 
-def exp_score(row, R):
+def _exp_base(row, R):
     asked = str(row.get("experience") or "").lower()
     if not re.search(r"year", asked):
         # Naukri encodes the real band in the URL slug: "...-6-to-10-years-261126915610"
@@ -120,6 +123,19 @@ def exp_score(row, R):
     if hi <= y + 6:
         return 30, f"asks {asked}: {have} is well short"
     return 12, f"asks {asked}: not eligible on experience"
+
+
+def exp_score(row, R):
+    """Experience dimension, with the owner's PV/regulatory exemption applied last (1 Dec 2026): those postings are
+    ranked on their merits even when the years asked exceed what the profile proves, because they are applied to
+    regardless. The gate in gates() says the same thing, so the verdict is never vetoed."""
+    score, note = _exp_base(row, R)
+    exempt, fam = XR.is_exempt(row.get("role"), row.get("desc") or "", R.search)
+    if not exempt:
+        return score, note
+    if score < 55:
+        return 55, f"{note}; gap accepted ({fam}) - PV/regulatory postings are applied to regardless of years asked"
+    return score, f"{note}; {fam} posting - applied to regardless of the years asked"
 
 
 def align_score(row, flags, R):
@@ -157,7 +173,11 @@ def gates(row, search):
     year_cap = search.get("max_years_asked")
     m = re.search(r"(\d+)\s*(?:-|–|to)\s*(\d+)\s*year", str(row.get("experience") or "").lower())
     if year_cap is not None and m and int(m.group(1)) > int(year_cap):
-        exp_gate = ("FAIL", f"asks {m.group(1)}+ years; cap is {year_cap}")
+        exempt, fam = XR.is_exempt(row.get("role"), row.get("desc") or "", search)
+        if exempt:
+            exp_gate = ("FLAG", f"asks {m.group(1)}+ years, cap is {year_cap} - {fam} exemption, apply anyway")
+        else:
+            exp_gate = ("FAIL", f"asks {m.group(1)}+ years; cap is {year_cap}")
     else:
         exp_gate = ("PASS", "within the experience cap")
     return loc_gate, pay_gate, exp_gate

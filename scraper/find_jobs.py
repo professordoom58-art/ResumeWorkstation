@@ -40,6 +40,7 @@ sys.path.append(os.path.join(C.ROOT, "src"))
 from safeio import atomic_json, read_json, xl_text
 from verify_application import scan_injection, scan_fee
 import role_rules as RR
+import experience_rules as XR
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 ROOT = C.ROOT
@@ -66,6 +67,7 @@ RUN_INFO_LABELS = {
     "dead_email": "postings with a dead email address",
     "posting_guard": "postings with instruction-like text (kept, flagged in Notes)",
     "location_role": "dropped: role not allowed in that state (licence rule)",
+    "experience_exempt": "kept with an experience gap (PV / drug-safety / regulatory, owner rule 1 Dec 2026)",
     "dup": "duplicates (all reasons below)",
     "dup_same_url_this_run": "  dup: same posting returned by another term/city this run",
     "dup_listed_earlier": "  dup: already listed in an earlier run (today or before)",
@@ -416,7 +418,9 @@ def mobile(raw):
     return d if re.fullmatch(r"[6-9]\d{9}", d) else ""
 
 
-def sweep(cfg, target, need):
+def sweep(cfg, target, need, only="all"):
+    """only: "all" (India + international), "india" or "intl" - lets the international pass run as its own process
+    after the India sweep, so a long India run does not delay the abroad results."""
     from jobspy import scrape_jobs
     match = kw_regex(cfg["match_keywords"])
     excl = re.compile("|".join(cfg.get("title_exclude") or ["$^"]), re.I)
@@ -459,11 +463,27 @@ def sweep(cfg, target, need):
             stats[key] = stats.get(key, 0) + n
 
     dropped = []  # every posting the board loop rejected, with the reason (written to jobs/logs/ at the end)
+    funnel = {}   # per-site raw -> dropped -> kept counts
+
+    def _fslot(site_name):
+        s = (site_name or "?").lower()
+        return funnel.setdefault(s, dict(raw=0, hours_old=0, dup=0, location=0, location_role=0, title=0,
+                                         relevance=0, pay_exp=0, other=0, kept_contact=0, kept_portal=0, errors=0))
+
+    def site_bump(site_name, key, n=1):
+        with lock:
+            d = _fslot(site_name)
+            d[key] = d.get(key, 0) + n
 
     def drop(reason, ctx):
         with lock:
             stats[reason] = stats.get(reason, 0) + 1
             dropped.append(dict(reason=reason, **ctx))
+            bucket = ("dup" if reason.startswith("dup") else
+                      "pay_exp" if reason in ("pay", "experience") else
+                      reason if reason in ("location", "location_role", "title", "relevance", "hours_old") else "other")
+            d = _fslot(ctx.get("site"))
+            d[bucket] += 1
 
     def email_quota_met():
         with lock:
@@ -609,10 +629,10 @@ def sweep(cfg, target, need):
         return leads_full() and portal_scan != "full"
 
     stats = dict(fetched=0, dup=0, blacklist=0, location=0, title=0, relevance=0, pay=0, experience=0,
-                 no_printed_contact=0, contact_rule=0,
+                 experience_exempt=0, no_printed_contact=0, contact_rule=0,
                  quota_full=0, contacted=0, scam=0, naukri_pages=0, site_posts=0, site_kept=0, dead_email=0,
                  posting_guard=0)
-    total_q, done_q = len(cfg["search_terms"]) * len(cfg["locations"]), 0
+    total_q, done_q = 0, 0  # real value once the plan below is built (it depends on `only`)
     started = datetime.datetime.now().isoformat(timespec="seconds")
     if sites_thread:
         sites_thread.start()
@@ -626,6 +646,22 @@ def sweep(cfg, target, need):
     use_naukri = "naukri" in sites
     import boards_extra as BX
     extra_boards = [b for b in cfg.get("extra_boards", []) if b in BX.SEARCH]
+    # ---- international pass (owner, 1 Dec 2026) ----------------------------------------------------------------
+    # Same gates, same workbook, different country site. India-only sources (Naukri, Internshala, Shine,
+    # Freshersworld) are skipped for these locations, the pay floor is in rupees so it is not applied, and the licence
+    # rule still drops any pharmacist/pharmacy row outside Haryana. Every row carries a work-authorisation note.
+    INTL = cfg.get("international") or {}
+    intl_pairs = []      # [(label, country)] e.g. ("Dubai, United Arab Emirates", "United Arab Emirates")
+    if INTL.get("enabled"):
+        for x in (INTL.get("locations") or []):
+            if isinstance(x, dict):
+                intl_pairs.append((f"{x['city']}, {x['country']}", str(x["country"])))
+            else:
+                intl_pairs.append((str(x), str(x)))
+    intl_label = {lab: c for lab, c in intl_pairs}
+    intl_terms = [str(t) for t in (INTL.get("terms") or [])]
+    intl_sites = [s for s in (INTL.get("sites") or ["indeed", "linkedin", "glassdoor"])
+                  if s in ("indeed", "linkedin", "glassdoor")]
     from concurrent.futures import ThreadPoolExecutor
     pool = ThreadPoolExecutor(max_workers=max(1, len(extra_boards) + 1))
     regions = naukri_regions(cfg["locations"])
@@ -653,8 +689,15 @@ def sweep(cfg, target, need):
                 if df is None or not len(df):
                     return None
                 posted = pd.to_datetime(df["date_posted"], errors="coerce").dt.date
-                return df[posted.isna() | (posted >= cutoff)]
+                fresh = df[posted.isna() | (posted >= cutoff)]
+                old_n = len(df) - len(fresh)
+                site_bump("naukri", "raw", len(df))
+                if old_n:
+                    site_bump("naukri", "hours_old", old_n)
+                    bump("hours_old", old_n)
+                return fresh
             nk_strikes += 1
+            site_bump("naukri", "errors")
             if nk_strikes >= 2:
                 use_naukri = False
                 print("  NAUKRI rate-limited twice (HTTP 406): stopped using Naukri for this run", flush=True)
@@ -666,16 +709,21 @@ def sweep(cfg, target, need):
     seen_extra = set()
     board_last = 0.0
     board_delay = float(cfg.get("delay_seconds", 3))
-    for term in cfg["search_terms"]:
-        for loc in cfg["locations"]:
+    # India first, then the international pairs: one flat plan so every row goes through the same gates.
+    plan = [] if only == "intl" else [(loc, term) for loc in cfg["locations"] for term in cfg["search_terms"]]
+    if only in ("all", "intl"):
+        plan += [(loc, term) for loc, _c in intl_pairs for term in (intl_terms or cfg["search_terms"])]
+    total_q = len(plan)
+    for loc, term in plan:
             if full():
                 break
+            is_intl = loc in intl_label
             frames = []
-            first_of_region = loc == next(l for l in cfg["locations"] if region_of[l] == region_of[loc])
+            first_of_region = (not is_intl) and loc == next(l for l in cfg["locations"] if region_of[l] == region_of[loc])
             # Internshala / Shine / Freshersworld run in parallel with JobSpy; deduplicated by (board, term, city_slug)
             wanted = lambda t: any(rx.search(t) for _, rx in match)
             futs = []
-            for b in extra_boards:
+            for b in ([] if is_intl else extra_boards):
                 cs = BX.city_slug(b, loc)
                 if not cs:
                     continue
@@ -694,13 +742,15 @@ def sweep(cfg, target, need):
                                          country_indeed=cfg.get("country", "India"), linkedin_fetch_description=True,
                                          description_format="markdown", verbose=0)
             try:
-                if board_sites:
+                if board_sites or is_intl:
                     wait = board_delay - (time.time() - board_last)
                     if wait > 0:
                         time.sleep(wait)
-                    frames.append(scrape_jobs(site_name=board_sites, search_term=term, location=loc,
+                    frames.append(scrape_jobs(site_name=(intl_sites or board_sites) if is_intl else board_sites,
+                                              search_term=term, location=loc,
                                               results_wanted=int(cfg.get("results_per_query", 40)), hours_old=hours,
-                                              country_indeed=cfg.get("country", "India"), description_format="markdown", verbose=0))
+                                              country_indeed=(intl_label.get(loc) if is_intl else cfg.get("country", "India")),
+                                              description_format="markdown", verbose=0))
                     board_last = time.time()
                 # Naukri once per region: at the first city of that region
                 if use_naukri and first_of_region:
@@ -726,7 +776,14 @@ def sweep(cfg, target, need):
                 if got:
                     xf = pd.DataFrame(got)
                     posted = pd.to_datetime(xf["date_posted"], errors="coerce").dt.date
-                    frames.append(xf[posted.isna() | (posted >= cutoff)])
+                    fresh = xf[posted.isna() | (posted >= cutoff)]
+                    bname = str(xf["site"].iloc[0]) if len(xf) else "extra"
+                    old_n = len(xf) - len(fresh)
+                    site_bump(bname, "raw", len(xf))
+                    if old_n:
+                        site_bump(bname, "hours_old", old_n)
+                        bump("hours_old", old_n)
+                    frames.append(fresh)
             frames = [f for f in frames if f is not None and len(f)]
             df = pd.concat(frames, ignore_index=True) if frames else None
             n = 0 if df is None else len(df)
@@ -734,6 +791,9 @@ def sweep(cfg, target, need):
             kept = 0
             for _, j in (df.iterrows() if n else []):
                 url = next((str(u) for u in (j.get("job_url"), j.get("job_url_direct")) if u is not None and str(u) not in ("", "nan")), "")
+                sname = str(j.get("site") or "?")
+                if sname not in ("naukri", "internshala", "shine", "freshersworld"):
+                    site_bump(sname, "raw")
                 company = str(j.get("company") or "").strip()
                 title = re.sub(r"\s+", " ", str(j.get("title") or "")).strip()
                 # same company + title counts as one job only in the SAME place: chains post one "Pharmacist" or
@@ -794,12 +854,18 @@ def sweep(cfg, target, need):
                 # Indeed often reports only a state code ("DL, India", "HR, India"): then judge by the searched city,
                 # but still apply the deny-list to the title and the posting's own location line.
                 vague = bool(re.fullmatch(r"\s*(?:[A-Z]{2}\s*,\s*)?(?:India|IN)?\s*", jl))
-                if deny.search(f"{locline} {venue}") or not (allow.search(f"{jl} {locline} {venue}") or (vague and allow.search(loc))):
+                if not is_intl and (deny.search(f"{locline} {venue}") or not (allow.search(f"{jl} {locline} {venue}") or (vague and allow.search(loc)))):
                     drop("location", ctx)
                     continue
                 # licence rule: a Haryana pharmacy registration only works inside Haryana, so a pharmacist/pharmacy
                 # posting elsewhere is not a lead at all (src/role_rules.py, profile/search.yaml role_location_rules)
-                loc_ok, rule_name, rule_why = RR.check(title, f"{jl} {locline} {venue}", cfg)
+                # a bare state code ("HR, India") proves nothing: Indeed prints it on New Delhi postings, so the
+                # city that was actually searched joins the evidence for the licence rule too (27 Nov rows
+                # "Pharmacist / New Delhi (HR, India)" were kept by exactly this gap).
+                lic_loc = f"{jl} {locline} {venue}"
+                if vague:
+                    lic_loc = f"{lic_loc} {loc}"
+                loc_ok, rule_name, rule_why = RR.check(title, lic_loc, cfg)
                 if not loc_ok:
                     drop("location_role", dict(ctx, rule=rule_name))
                     continue
@@ -810,14 +876,20 @@ def sweep(cfg, target, need):
                     drop("relevance", ctx)
                     continue
                 pay = monthly_max(j, desc)
-                if floor and pay is not None and pay < floor:
+                if floor and not is_intl and pay is not None and pay < floor:
                     drop("pay", ctx)
                     continue
                 exp_src = desc or str(j.get("experience_range") or "")
                 yrs, exp_txt = min_years(exp_src)
+                exp_gap = ""
                 if max_yrs is not None and yrs is not None and yrs > max_yrs:
-                    drop("experience", ctx)
-                    continue
+                    # owner rule, 1 Dec 2026: PV / drug-safety / regulatory postings are applied to whatever they ask
+                    exempt, fam = XR.is_exempt(title, desc, cfg)
+                    if not exempt:
+                        drop("experience", ctx)
+                        continue
+                    exp_gap = f"{XR.reason(fam)}; posting asks {exp_txt or f'{yrs}+ years'}"
+                    bump("experience_exempt")
                 emails = [e for e in C.clean_emails(desc + " " + str(j.get("emails") or ""))
                           if not any(b in e.split("@")[1] for b in BOARD_DOMAINS)]
                 emails, dead = split_mail(emails)
@@ -831,11 +903,15 @@ def sweep(cfg, target, need):
                     drop("scam", ctx)
                     continue
                 note = ""
+                if is_intl:
+                    note = (f"International posting ({loc}): confirm visa sponsorship / right to work before applying")
                 if walk and walk["walkin"]:
                     when = f"{walk['start']} to {walk['end']}" if walk["start"] else ""
                     note = "; ".join(x for x in (f"Walk-in {when}".strip(), walk["timing"], walk["venue"][:120]) if x)
                 if dead:
                     note = "; ".join(x for x in (note, f"posting's email {', '.join(dead)} has no mail server (typo?) - not used") if x)
+                if exp_gap:  # PV / regulatory posting that asks more years than the cap: kept on purpose
+                    note = "; ".join(x for x in (note, exp_gap) if x)
                 is_scam, note, guard = guard_posting(desc, note)
                 if is_scam:  # a fee/deposit demand the scam-word list missed
                     drop("scam", ctx)
@@ -850,6 +926,7 @@ def sweep(cfg, target, need):
                                        experience=(exp_txt or str(j.get("experience_range") or ""))[:30], pay_month=pay,
                                        site=site, date_posted=str(j.get("date_posted") or "")[:10], source_url=url,
                                        matched=hits, note=note[:300], guard=guard))
+                    site_bump(site, "kept_portal")
                     continue
                 # "all" (the config default since 27 Nov) means email, phone OR website posting: a row that still has
                 # no contact at all was already sent to "Apply on site" above, so anything reaching here passes.
@@ -865,6 +942,7 @@ def sweep(cfg, target, need):
                                  source_url=url, note=note, guard=guard, desc=desc[:4000]))
                 if admit(row):
                     kept += 1
+                    site_bump(site, "kept_contact")
                 if full():
                     break
             n_rows, n_em, n_ph = snapshot()
@@ -874,12 +952,53 @@ def sweep(cfg, target, need):
             progress(state="running", date=TODAY.isoformat(), started=started, queries_done=done_q, queries_total=total_q,
                      term=term, location=loc, leads=n_rows, target=target, emails=n_em, phones=n_ph,
                      portal=len(portal))
-        if full():
-            break
     if sites_thread:
         if full():
             stop.set()
         sites_thread.join()
+    if cfg.get("linkedin_chrome_posts"):
+        try:
+            import linkedin_chrome_posts as LCP
+            li_rows, li_stats = LCP.scrape_linkedin_posts(cfg)
+            site_bump("linkedin_posts", "raw", li_stats.get("scanned", 0))
+            if li_stats.get("login_blocked"):
+                site_bump("linkedin_posts", "errors")
+            for r in li_rows:
+                url = r.get("url") or ""
+                if not url or not claim(url):
+                    site_bump("linkedin_posts", "dup")
+                    continue
+                desc = r.get("description") or ""
+                emails, dead = split_mail(r.get("emails") or [])
+                if dead:
+                    bump("dead_email", len(dead))
+                phones = sorted(p for p in (mobile(x) for x in (r.get("phones") or [])) if p)
+                if C.scam_hit(desc, scam_words):
+                    site_bump("linkedin_posts", "other")
+                    continue
+                is_scam, note, guard = guard_posting(desc, "")
+                if is_scam:
+                    site_bump("linkedin_posts", "other")
+                    continue
+                hits = [w for w, rx in match if rx.search(f"{r['title']}\n{desc}")]
+                score = len(hits) + sum(1 for w, rx in match if rx.search(r["title"]))
+                if not emails and not phones:
+                    portal.append(dict(score=max(score, min_match), company=r["company"][:80], role=r["title"][:120],
+                                       location=r["location"][:70], experience="", pay_month=None, site="linkedin_posts",
+                                       date_posted=r["date_posted"], source_url=url, matched=hits, note=note[:300],
+                                       guard=guard))
+                    site_bump("linkedin_posts", "kept_portal")
+                else:
+                    row = dict(score=max(score, min_match), company=r["company"][:80], role=r["title"][:120],
+                               location=r["location"][:70], experience="", pay_month=None, emails=emails,
+                               phones=phones, hr_name=r.get("hr_name", "")[:60], matched=hits,
+                               term="linkedin_chrome_posts", site="linkedin_posts", date_posted=r["date_posted"],
+                               source_url=url, note=note, guard=guard, desc=desc[:4000])
+                    if admit(row):
+                        site_bump("linkedin_posts", "kept_contact")
+        except Exception as e:
+            print(f"  ERR linkedin_chrome_posts: {str(e)[:120]}", flush=True)
+            site_bump("linkedin_posts", "errors")
     stats["naukri_page_failures"] = pages.failed
     stats["naukri_regions"] = len(regions)
     logging.getLogger("jobspy").removeHandler(watch)
@@ -892,6 +1011,15 @@ def sweep(cfg, target, need):
         by_site[r.get("site", "?")] = by_site.get(r.get("site", "?"), 0) + 1
     stats["by_site"] = ", ".join(f"{k} {v}" for k, v in sorted(by_site.items(), key=lambda kv: -kv[1]))  # str: Excel cell
     print(f"BY SITE (leads + apply-on-site): {stats['by_site']}", flush=True)
+    for bs, bcnt in watch.blocked.items():
+        if bcnt:
+            site_bump(bs, "errors", bcnt if bcnt < 99 else 2)
+    print("\nFUNNEL SUMMARY (per board):", flush=True)
+    print("  site          |   raw |   old |   dup |   loc | roleL | title |   rel | payEx | contact |  site | err", flush=True)
+    for bs in sorted(funnel):
+        d = funnel[bs]
+        print(f"  {bs:13} | {d['raw']:5} | {d['hours_old']:5} | {d['dup']:5} | {d['location']:5} | {d['location_role']:5} | "
+              f"{d['title']:5} | {d['relevance']:5} | {d['pay_exp']:5} | {d['kept_contact']:7} | {d['kept_portal']:5} | {d['errors']:3}", flush=True)
     write_drop_log(dropped)
     return rows, stats, portal
 
@@ -1374,6 +1502,9 @@ def main():
     ap.add_argument("--target", type=int)
     ap.add_argument("--need", choices=("balanced", "both", "email", "phone", "any", "all"))
     ap.add_argument("--append", action="store_true", help="search again and add new leads to today's list")
+    ap.add_argument("--only", choices=("all", "india", "intl"), default="all",
+                    help="which half of the plan to run: india | intl | all (default). 'intl' runs the "
+                         "international locations in profile/search.yaml as their own process")
     ap.add_argument("--dry-run", action="store_true",
                     help="search and print what would be kept/dropped; writes only jobs/logs/dropped_*.csv")
     a = ap.parse_args()
@@ -1384,7 +1515,7 @@ def main():
         cfg["_append"] = True  # judge "listed earlier" exactly like a real --append run today
         target = a.target or int(cfg.get("target", 60))
         need = a.need or cfg.get("need_contact", "balanced")
-        rows, stats, portal = sweep(cfg, target, need)
+        rows, stats, portal = sweep(cfg, target, need, a.only)
         print(f"\nDRY RUN (nothing written): {len(rows)} leads, {len(portal)} apply-on-site")
         for k, v in stats.items():
             print(f"  {RUN_INFO_LABELS.get(k, k)}: {v}")
@@ -1397,14 +1528,20 @@ def main():
     if os.path.exists(xlsx):
         if not a.append:
             sys.exit(f"{xlsx} already exists - use --append to search again and add to it.")
+        try:
+            with open(xlsx, "r+b"):
+                pass
+        except PermissionError:
+            sys.exit(f"{xlsx} is open in Excel - close it and re-run.")
         existing = read_json(xlsx[:-5] + ".json", []) or []
         cfg["_append"] = True
         if need == "balanced":  # only top up what today's list still lacks
             cfg["quota_email"] = max(0, (target + 1) // 2 - sum(1 for r in existing if r.get("emails")))
             cfg["quota_phone"] = max(0, target // 2 - sum(1 for r in existing if r.get("phones")))
         print(f"appending to today's list ({len(existing)} leads already there)", flush=True)
-    print(f"target {target} leads, contact rule '{need}', {len(cfg['search_terms'])} terms x {len(cfg['locations'])} locations", flush=True)
-    rows, stats, portal = sweep(cfg, target, need)
+    print(f"target {target} leads, contact rule '{need}', {len(cfg['search_terms'])} terms x {len(cfg['locations'])} locations"
+          f"{', plus international' if a.only != 'india' else ''}", flush=True)
+    rows, stats, portal = sweep(cfg, target, need, a.only)
     if existing or (a.append and os.path.exists(xlsx)):
         append_excel(rows, xlsx)
         rows_all = existing + rows

@@ -17,14 +17,33 @@ const SHOTS = path.join(__dirname, 'shots'); fs.mkdirSync(SHOTS, { recursive: tr
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 const rand = (a, b) => a + Math.floor(Math.random() * (b - a));
 
+async function discardOpenCompose(page) {
+  for (let i = 0; i < 4; i++) {
+    const body = await page.$('div[aria-label="Message Body"]');
+    if (!body) return;
+    const discarded = await page.evaluate(() => {
+      const b = document.querySelector('div[aria-label="Message Body"]');
+      let box = b && b.parentElement;
+      while (box && !box.querySelector('input[name="subjectbox"]')) box = box.parentElement;
+      const trash = box && box.querySelector('[aria-label*="Discard draft" i], [data-tooltip*="Discard draft" i]');
+      if (trash) { trash.click(); return true; }
+      return false;
+    });
+    if (!discarded) await page.keyboard.press('Escape').catch(() => {});
+    await page.waitForTimeout(800);
+  }
+}
+
 async function openCompose(page) {
+  await discardOpenCompose(page);
   for (let i = 0; i < 4; i++) {
     try {
       const btn = page.locator('div[role="button"]').filter({ hasText: /^Compose$/ }).first();
       if (await btn.count()) { await btn.click({ timeout: 15000 }); }
       else { await page.getByRole('button', { name: /^compose$/i }).first().click({ timeout: 15000 }); }
       await page.waitForTimeout(2500);
-      if (await page.$('div[aria-label="Message Body"]')) return true;
+      if (await page.$('div[aria-label="Message Body"]') &&
+          (await page.$('input[aria-label="To recipients"]') || await page.$('input[name="to"]'))) return true;
     } catch (e) { await page.waitForTimeout(1500); }
   }
   return false;
@@ -35,21 +54,30 @@ async function setTo(page, addr) {
     const el = await page.$('input[aria-label="To recipients"]') || await page.$('input[name="to"]');
     if (!el) return 'NOFIELD';
     await el.click({ timeout: 10000 }).catch(() => {});
+    await el.focus().catch(() => {});
     await page.keyboard.press('Control+A');
     await page.keyboard.press('Backspace');
     await page.waitForTimeout(300);
-    await page.keyboard.insertText(addr);
+    await el.type(addr, { delay: 25 }).catch(() => {});
     await page.waitForTimeout(1200);
-    const val = await page.evaluate(() => {
+    const val = await page.evaluate((a) => {
       const i = document.querySelector('input[aria-label="To recipients"]') || document.querySelector('input[name="to"]');
-      return i ? i.value.trim() : 'NOFIELD';
-    });
+      if (!i) return 'NOFIELD';
+      const v = i.value.trim();
+      if (v) return v;
+      let box = i.parentElement;
+      while (box && !box.querySelector('input[name="subjectbox"]')) box = box.parentElement;
+      return (box && box.innerText.toLowerCase().includes(a.toLowerCase())) ? a : '';
+    }, addr);
     if (val.toLowerCase() === addr.toLowerCase()) {
       await page.keyboard.press('Enter');
       await page.waitForTimeout(1600);
       const state = await page.evaluate(() => {
-        const i = document.querySelector('input[aria-label="To recipients"]') || document.querySelector('input[name="to"]');
-        const t = document.body.innerText;
+        const b = document.querySelector('div[aria-label="Message Body"]');
+        let box = b && b.parentElement;
+        while (box && !box.querySelector('input[name="subjectbox"]')) box = box.parentElement;
+        const i = (box || document).querySelector('input[aria-label="To recipients"]') || (box || document).querySelector('input[name="to"]');
+        const t = box ? box.innerText : '';
         return { val: i ? i.value.trim() : 'NOFIELD',
                  bad: /address wasn.t found|isn.t a valid|Please enter a valid|couldn.t be found|not recognized/i.test(t) };
       });
@@ -120,12 +148,15 @@ async function fillBody(page, text) {
           console.log(`[${d.id}] ABORT to=${t}`);
           await page.keyboard.press('Escape'); await page.waitForTimeout(1200);
         } else {
+          // Focus, never a pointer click: once a recipient is entered Gmail lays an invisible utility iframe
+          // (name="I__HC_…") over the subject line, so a real click retries until it times out (3 Dec 2026).
+          // element.focus() + keyboard.insertText writes the same text and cannot be intercepted.
           const sub = await page.$('input[name="subjectbox"]');
-          await sub.click({ timeout: 10000 });
+          await sub.focus();
           await page.keyboard.insertText(d.subject);
           await page.waitForTimeout(400);
           const eb = await page.$('div[aria-label="Message Body"]');
-          await eb.click({ timeout: 10000 });
+          await eb.focus();
           await page.waitForTimeout(300);
           await fillBody(page, body);
           await page.waitForTimeout(700);
@@ -145,15 +176,22 @@ async function fillBody(page, text) {
             console.log(`[${d.id}] ABORT attachment`);
             await page.keyboard.press('Escape'); await page.waitForTimeout(1200);
           } else {
+            const beforeCnt = await page.locator('div[aria-label="Message Body"]').count();
             await clickSendInCompose(page);
             await page.waitForTimeout(5000);
-            if (await page.$('div[aria-label="Message Body"]')) {
+            const sentCheck = async () => page.evaluate((prev) => {
+              const cnt = document.querySelectorAll('div[aria-label="Message Body"]').length;
+              const toast = /message sent/i.test(document.body.innerText || '');
+              return { ok: toast || cnt < prev, toast, cnt };
+            }, beforeCnt);
+            let sres = await sentCheck();
+            if (!sres.ok) {
               await page.keyboard.press('Control+Enter');
               await page.waitForTimeout(6000);
+              sres = await sentCheck();
             }
-            const still = await page.$('div[aria-label="Message Body"]');
-            rec.result = still ? 'UNSURE' : 'SENT';
-            rec.note = still ? 'compose still open' : 'compose closed';
+            rec.result = sres.ok ? 'SENT' : 'UNSURE';
+            rec.note = sres.toast ? 'toast Message sent' : (sres.ok ? 'compose closed' : 'compose still open');
             console.log(`[${d.id}] ${rec.result} -> ${d.to}`);
             await page.screenshot({ path: path.join(SHOTS, 's_' + d.id + '.png') }).catch(() => {});
           }

@@ -58,3 +58,38 @@ def test_posting_guard_flags_injection_without_crashing(offline):
     rows, stats, _ = F.sweep(cfg, 60, "balanced")
     assert len(rows) == 2 and stats["posting_guard"] == 1
     assert any("POSTING GUARD" in r["note"] for r in rows)
+
+
+def test_international_pass_keeps_desk_roles_and_drops_foreign_pharmacist(offline):
+    """Owner rule 1 Dec 2026: international postings join the same sweep. A PV row abroad is kept (with a visa note and
+    no rupee pay floor), while a pharmacist row abroad is still dropped by the Haryana licence rule."""
+    results, cfg, _ = offline
+    cfg = dict(cfg, max_years_asked=3, pay_floor_month=20000, min_match=1,
+               match_keywords=["pharmacovigilance", "pharmacist", "drug safety"],
+               international={"enabled": True, "terms": ["pharmacovigilance", "pharmacist abroad"], "sites": ["indeed"],
+                              "locations": [{"city": "Dubai", "country": "united arab emirates"}]})
+    results["pharmacovigilance"] = [_job("intl1", "Syneos", "Pharmacovigilance Associate",
+                                         loc="Dubai, United Arab Emirates",
+                                         desc="PV Associate. 3-5 years. Drug safety, ICSR. Pay AED 12000 a month. "
+                                              "Email hr@syneos.example")]
+    results["pharmacist abroad"] = [_job("intl2", "Aster", "Pharmacist", loc="Dubai, United Arab Emirates",
+                                         desc="Pharmacist needed. B.Pharm. Email hr@aster.example")]
+    rows, stats, _ = F.sweep(cfg, 60, "all")
+    assert [r["company"] for r in rows] == ["Syneos"]
+    assert "International posting (Dubai, united arab emirates)" in rows[0]["note"]
+    assert "visa sponsorship" in rows[0]["note"]
+    assert stats["location_role"] == 1
+
+def test_only_intl_skips_the_india_matrix(offline):
+    """--only intl runs the international locations as their own process: the India terms must not be searched."""
+    results, cfg, _ = offline
+    cfg = dict(cfg, max_years_asked=3, pay_floor_month=20000, min_match=1,
+               match_keywords=["pharmacovigilance", "pharmacist"],
+               international={"enabled": True, "terms": ["pharmacovigilance"], "sites": ["indeed"],
+                              "locations": [{"city": "Dubai", "country": "united arab emirates"}]})
+    results["pharmacovigilance"] = [_job("dubai1", "Syneos", "Pharmacovigilance Associate",
+                                         loc="Dubai, United Arab Emirates",
+                                         desc="PV Associate. Drug safety. Email hr@syneos.example")]
+    rows, _stats, _portal = F.sweep(cfg, 60, "all", only="intl")
+    assert [r["company"] for r in rows] == ["Syneos"]
+    assert "International posting" in rows[0]["note"]

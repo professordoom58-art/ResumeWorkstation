@@ -10,7 +10,8 @@ const extra = process.argv.slice(3);
   const out = [];
   for (const { label, q } of qs) {
     await page.goto('https://mail.google.com/mail/u/0/#search/' + encodeURIComponent(q), { waitUntil: 'load', timeout: 90000 });
-    await page.waitForTimeout(5500);
+    await page.waitForFunction(() => location.hash.includes('#search/'), { timeout: 15000 }).catch(() => {});
+    await page.waitForTimeout(6500);
     const r = await page.evaluate(() => {
       const main = document.querySelector('div[role="main"]');
       const rows = main ? [...main.querySelectorAll('tr.zA')].filter(tr => tr.offsetParent !== null) : [];

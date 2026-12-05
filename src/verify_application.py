@@ -235,22 +235,40 @@ def _is_hard_keyword(gram, protected):
     return any(p in g for p in protected)
 
 
-def check_echo(rep, desc, label, candidate_texts, protected=None):
+# Function words and the letter's structural labels. A 5-word run built only from these plus the employer name, the
+# advertised role title and product names is not a copied requirement: §4 of CLAUDE.md *requires* "I would like to
+# apply for the <Role> position at <Company>", so those words must coincide with the posting. Content words
+# (prepare, review, ensure, submissions, compliance, ...) are deliberately absent, so a lifted requirement still fails.
+ECHO_FUNCTION_WORDS = frozenset("""
+a an and at by for from in into of on or our the their this to with within
+application subject position role job opening post candidate applicant
+""".split())
+
+
+def _exempt_by_vocab(gram, vocab):
+    return all(w in vocab or w in ECHO_FUNCTION_WORDS for w in gram)
+
+
+def check_echo(rep, desc, label, candidate_texts, protected=None, vocab=None):
     if not desc:
         return
     protected = hard_keywords() if protected is None else protected
+    vocab = frozenset(vocab or ())
     post = words(desc)
     for name, ctext in candidate_texts.items():
         cw = words(ctext)
         lifted = ngrams(cw, 5) & ngrams(post, 5)
         hard = {g for g in lifted if _is_hard_keyword(g.split(), protected)}
-        real = lifted - hard
+        named = {g for g in lifted - hard if _exempt_by_vocab(g.split(), vocab)}
+        real = lifted - hard - named
         if real:
             shown = "; ".join(f'"{x}"' for x in list(real)[:3])
             rep.add("ECHO", FAIL, f"{label}: {len(real)} run(s) of 5+ words copied from the posting into {name}: {shown}")
         else:
-            rep.add("ECHO", PASS, f"{label}: no 5-word lift from the posting into {name}"
-                                   f"{' (only hard keywords: ' + '; '.join(sorted(hard)) + ')' if hard else ''}")
+            note = ""
+            if hard or named:
+                note = " (only names/tools: " + "; ".join(sorted(hard | named)[:3]) + ")"
+            rep.add("ECHO", PASS, f"{label}: no 5-word lift from the posting into {name}{note}")
     low = desc.lower()
     used = [v for v in VOICE_HINTS if v in low and any(v in t.lower() for t in candidate_texts.values())]
     if used:
@@ -329,7 +347,25 @@ def check_claims(rep, texts, rules=None):
 # ---------------------------------------------------------------- posting lookup
 def find_posting(job_id):
     """Locate a posting description by lead id. The Excel id JMMDD-NN is positional: row NN of
-    jobs/Job_Leads_<YYYY-MM-DD>.json written on that MM-DD (the file is the run's lead list, in order)."""
+    jobs/Job_Leads_<YYYY-MM-DD>.json written on that MM-DD (the file is the run's lead list, in order).
+    Video-editor leads use the same shape with a V prefix: jobs/video_editor_leads_<date>.json, matched by their own
+    `id` field (they are ranked, not appended in discovery order)."""
+    mv = re.match(r"V(\d\d)(\d\d)-(\d+)$", (job_id or "").upper())
+    if mv:
+        mon, day = mv.group(1), mv.group(2)
+        for path in sorted(glob.glob(os.path.join(ROOT, "jobs", "video_editor_leads_*.json")), reverse=True):
+            dm = re.search(r"video_editor_leads_(\d{4})-(\d\d)-(\d\d)\.json$", os.path.basename(path))
+            if not dm or (dm.group(2), dm.group(3)) != (mon, day):
+                continue
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                continue
+            by_id = next((r for r in data if str(r.get("id", "")).upper() == job_id.upper()), None)
+            if by_id:
+                return by_id, path
+        return None, None
     mm = re.match(r"J(\d\d)(\d\d)-(\d+)$", (job_id or "").upper())
     if not mm:
         return None, None
