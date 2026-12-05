@@ -1,10 +1,18 @@
-// node li_apply.js <url> [--go] - inspect a LinkedIn job page: signed in?, Easy Apply?, then (with --go) submit.
+// node li_apply.js <url> [--go] [--force] - inspect a LinkedIn job page: signed in?, Easy Apply?, then (with --go) submit & record.
 const L = require('./lib');
+const G = require('./guard');
 
 (async () => {
   const url = process.argv[2];
   const go = process.argv.includes('--go');
-  if (!url) { console.error('usage: node li_apply.js <linkedin job url> [--go]'); process.exit(2); }
+  const force = process.argv.includes('--force');
+  if (!url) { console.error('usage: node li_apply.js <linkedin job url> [--go] [--force]'); process.exit(2); }
+  G.requireGuard();
+  const preHit = G.portalAlreadyApplied(url, 'linkedin', '', '');
+  if (preHit && !force) {
+    console.log(`ABORT: already applied in sent_all.json (${preHit}) - pass --force to override`);
+    process.exit(0);
+  }
   const { browser } = await L.attach();
   const page = await browser.contexts()[0].newPage();
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 });
@@ -28,8 +36,15 @@ const L = require('./lib');
     };
   });
 
-  console.log('STATE', JSON.stringify(await read()));
+  const initState = await read();
+  console.log('STATE', JSON.stringify(initState));
+  const dupHit = G.portalAlreadyApplied(url, 'linkedin', initState.company, initState.h1 || initState.title);
+  if (dupHit && !force) {
+    console.log(`ABORT: already applied in sent_all.json (${dupHit}) - pass --force to override`);
+    L.done(); return;
+  }
 
+  let submittedText = '';
   if (go) {
     const clicked = await page.evaluate(() => {
       const b = [...document.querySelectorAll('button')].find(e => /^easy apply$/i.test((e.innerText || '').trim()) && e.offsetParent !== null);
@@ -63,11 +78,24 @@ const L = require('./lib');
       await page.waitForTimeout(3000);
       if (wants === 'submit') {
         const after = await page.evaluate(() => ({ t: document.body.innerText.slice(0, 300) }));
+        submittedText = after.t || '';
         console.log('AFTER_SUBMIT', JSON.stringify(after));
         break;
       }
     }
   }
-  console.log('FINAL', JSON.stringify(await read()));
+  const finalState = await read();
+  console.log('FINAL', JSON.stringify(finalState));
+  if (go && (finalState.applied.length > 0 || /application was sent|submitted/i.test(submittedText))) {
+    G.recordPortal({
+      portal: 'linkedin',
+      company: initState.company,
+      role: initState.h1 || initState.title,
+      url,
+      result: 'SENT',
+      note: 'li_apply.js --go submitted',
+    });
+    console.log('RECORDED in sent_all.json');
+  }
   L.done();
 })().catch((e) => { console.error('ERR', e.message); process.exit(1); });

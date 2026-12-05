@@ -5,6 +5,7 @@
 //   3. writes a temp file and renames it over the original, so a crash or a reader never sees half a file.
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const SENTF = process.env.SENT_GUARD_FILE || path.join(ROOT, 'outbox', 'sent_all.json');
@@ -69,4 +70,59 @@ function alreadyContacted(id, to) {
   return '';
 }
 
-module.exports = { SENTF, CONTACTED, requireGuard, read, record, alreadyContacted, withLock };
+function canonUrl(u) {
+  if (!u) return '';
+  try {
+    const parsed = new URL(String(u).trim());
+    for (const k of [...parsed.searchParams.keys()]) {
+      if (/^(utm_|ref|src|from|trk|tracking)/i.test(k)) parsed.searchParams.delete(k);
+    }
+    parsed.hash = '';
+    const p = parsed.pathname.replace(/\/+$/, '').toLowerCase();
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${p}${parsed.search}`;
+  } catch (_) {
+    return String(u).trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+function normPart(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+function portalKey(portal, company, role) {
+  const p = normPart(portal), c = normPart(company), r = normPart(role);
+  return (p && c && r) ? `${p}:${c}|${r}` : '';
+}
+
+function portalAlreadyApplied(url, portal, company, role) {
+  const s = read();
+  const cu = canonUrl(url);
+  const pk = portalKey(portal, company, role);
+  for (const v of Object.values(s)) {
+    if (!CONTACTED.has(v.result)) continue;
+    if (cu && (canonUrl(v.url || '') === cu || canonUrl(v.to || '') === cu)) return 'url';
+    if (pk && v.portal_key === pk) return 'portal_role';
+  }
+  return '';
+}
+
+function recordPortal({ id, portal, company = '', role = '', url, result = 'SENT', note = '' }) {
+  const cu = canonUrl(url);
+  const recId = id || ('PORTAL-' + crypto.createHash('sha1').update(cu || `${portal}:${company}:${role}`).digest('hex').slice(0, 10));
+  return record(recId, {
+    to: cu,
+    url: cu,
+    portal: String(portal || '').toLowerCase(),
+    company: String(company || '').trim(),
+    role: String(role || '').trim(),
+    portal_key: portalKey(portal, company, role),
+    result,
+    at: new Date().toISOString(),
+    note,
+  });
+}
+
+module.exports = {
+  SENTF, CONTACTED, requireGuard, read, record, alreadyContacted, withLock,
+  canonUrl, portalKey, portalAlreadyApplied, recordPortal,
+};

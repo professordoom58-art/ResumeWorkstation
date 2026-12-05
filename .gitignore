@@ -31,6 +31,8 @@ __pycache__/
 src/w2p.ps1
 ~$*
 .env
+.env.*
+.pytest_cache/
 .claude/settings.local.json
 
 # ---- Mihir's original per-job Python specs (contact details + every company applied to) ----

@@ -58,3 +58,42 @@ def test_sync_handles_bad_timestamp_and_partial(repo):
 def test_first_date():
     assert X.first_date("2026-11-26T10:00:00Z") == datetime.date(2026, 11, 26)
     assert X.first_date("") is None and X.first_date(None) is None
+
+
+def test_sync_updates_apply_on_site_sheet(repo):
+    wb = openpyxl.load_workbook(repo / "jobs" / "Job_Leads_2026-11-26.xlsx")
+    ps = wb.create_sheet("Apply on site")
+    ps.append(["Fit", "Company", "Role", "Location", "Experience", "Pay / month", "Site", "Posted", "Link", "Applied?", "Notes"])
+    ps.append(["Strong", "Acme", "PV Associate", "Gurugram", "0-2 yrs", "not stated", "indeed", "2026-11-26",
+               "https://in.indeed.com/viewjob?jk=111&utm_source=x", "No", ""])
+    ps.append(["Good", "Beta", "CRA", "Noida", "1-2 yrs", "not stated", "linkedin", "2026-11-26",
+               "https://www.linkedin.com/jobs/view/999", "No", "=cmd|evil"])
+    ps.append(["Apply", "Other", "QC", "Delhi", "1-2 yrs", "not stated", "naukri", "2026-11-26",
+               "https://www.naukri.com/job/333", "No", ""])
+    wb.save(repo / "jobs" / "Job_Leads_2026-11-26.xlsx")
+
+    sent = json.loads((repo / "outbox" / "sent_all.json").read_text(encoding="utf-8"))
+    sent["PORTAL-1"] = {
+        "to": "https://in.indeed.com/viewjob?jk=111",
+        "url": "https://in.indeed.com/viewjob?jk=111",
+        "portal": "indeed", "company": "Acme", "role": "PV Associate",
+        "result": "SENT", "at": "2026-11-26T12:00:00Z",
+    }
+    sent["PORTAL-2"] = {
+        "to": "https://www.linkedin.com/jobs/view/other",
+        "url": "https://www.linkedin.com/jobs/view/other",
+        "portal": "linkedin", "company": "Beta", "role": "CRA",
+        "portal_key": "linkedin:beta|cra",
+        "result": "SENT", "at": "2026-11-26T12:05:00Z",
+    }
+    (repo / "outbox" / "sent_all.json").write_text(json.dumps(sent), encoding="utf-8")
+
+    X.sync("2026-11-26")
+    wb2 = openpyxl.load_workbook(repo / "jobs" / "Job_Leads_2026-11-26.xlsx")
+    ps2 = wb2["Apply on site"]
+    H = {c.value: c.column for c in ps2[1]}
+    assert ps2.cell(2, H["Applied?"]).value == "Yes"
+    assert "Applied via indeed on 2026-11-26" in ps2.cell(2, H["Notes"]).value
+    assert ps2.cell(3, H["Applied?"]).value == "Yes"
+    assert ps2.cell(3, H["Notes"]).data_type == "s"
+    assert ps2.cell(4, H["Applied?"]).value == "No"

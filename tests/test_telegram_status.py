@@ -39,3 +39,22 @@ def test_rank_leads_off_target_helper_still_importable():
     from rank_leads import _off_target  # telegram_status.py imports this name
     assert _off_target("telecaller - customer support") is True
     assert _off_target("hospital pharmacist") is False
+
+
+def test_build_status_includes_apply_on_site_counts(tmp_path, monkeypatch):
+    import openpyxl
+    (tmp_path / "jobs").mkdir()
+    today = datetime.date.today().isoformat()
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["ID", "Company", "Role / Opening", "HR Email", "Status"])
+    ws.append(["J1", "Acme", "PV Associate", "a@b.in", "To Send"])
+    ps = wb.create_sheet("Apply on site")
+    ps.append(["Fit", "Company", "Role", "Location", "Experience", "Pay / month", "Site", "Posted", "Link", "Applied?", "Notes"])
+    ps.append(["Strong", "C1", "R1", "Delhi", "", "", "indeed", today, "https://x/1", "Yes", ""])
+    ps.append(["Good", "C2", "R2", "Noida", "", "", "linkedin", today, "https://x/2", "No", ""])
+    ps.append(["Apply", "C3", "R3", "Gurugram", "", "", "naukri", today, "https://x/3", "Skipped", ""])
+    wb.save(tmp_path / "jobs" / f"Job_Leads_{today}.xlsx")
+    monkeypatch.setattr(T, "ROOT", str(tmp_path))
+    text, _ = T.build_status()
+    assert "Apply on site" in text and "3 · 1 applied · 1 left · 1 skipped" in text

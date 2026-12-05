@@ -142,6 +142,24 @@ def read_excel(today):
     return [dict(zip(hdr, r)) for r in rows[1:] if r and r[0]]
 
 
+def read_portal(today):
+    path = os.path.join(ROOT, "jobs", f"Job_Leads_{today}.xlsx")
+    if not os.path.exists(path):
+        return []
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        if "Apply on site" not in wb.sheetnames:
+            return []
+        rows = list(wb["Apply on site"].iter_rows(values_only=True))
+    finally:
+        wb.close()
+    if not rows:
+        return []
+    hdr = [str(h) for h in rows[0]]
+    return [dict(zip(hdr, r)) for r in rows[1:] if r and any(r)]
+
+
 def build_status():
     """One short message: header, sweep, pipeline, what is next, what was last sent, anything wrong.
 
@@ -210,6 +228,16 @@ def build_status():
             q.sort(key=lambda r: str(r.get("Fit") or "") != "Strong")  # Strong first if the Fit column says so
             lines.append("⏭ " + BL.join(
                 f"{esc(clip(r.get('Role / Opening'), 34))} @ {esc(clip(r.get('Company'), 22))}" for r in q[:2]))
+
+    p_rows = read_portal(today)
+    if p_rows:
+        p_app = sum(1 for r in p_rows if str(r.get("Applied?") or "").strip().lower() in ("yes", "y", "applied"))
+        p_skip = sum(1 for r in p_rows if str(r.get("Applied?") or "").strip().lower() in ("skipped", "skip"))
+        p_left = len(p_rows) - p_app - p_skip
+        pline = f"🌐 <b>Apply on site</b>: {len(p_rows)} · {p_app} applied · {p_left} left"
+        if p_skip:
+            pline += f" · {p_skip} skipped"
+        lines.append(pline)
 
     # --- what was sent today: one line for the tally, one for the latest
     sf = os.path.join(ROOT, "outbox", "sent_all.json")

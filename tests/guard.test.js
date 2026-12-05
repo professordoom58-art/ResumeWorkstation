@@ -35,6 +35,19 @@ const writer = (prefix, n) => `
   fs.utimesSync(file + '.lock', new Date(0), new Date(0));      // ...older than the stale limit is taken over
   const r = spawnSync(process.execPath, ['-e', writer('S', 1)], { env, encoding: 'utf8' });
   assert.strictEqual(r.status, 0, r.stderr);
+
+  const portalCheck = spawnSync(process.execPath, ['-e', `
+    const G = require(${JSON.stringify(GUARD)});
+    G.recordPortal({ portal: 'indeed', company: 'Acme Pharma', role: 'PV Associate',
+      url: 'https://in.indeed.com/viewjob?jk=abc123&utm_source=test', result: 'SENT' });
+    console.log(JSON.stringify([
+      G.portalAlreadyApplied('https://in.indeed.com/viewjob?jk=abc123&ref=x', 'indeed', '', ''),
+      G.portalAlreadyApplied('https://in.indeed.com/viewjob?jk=other', 'indeed', 'Acme Pharma', 'PV Associate'),
+      G.portalAlreadyApplied('https://in.indeed.com/viewjob?jk=other', 'indeed', 'Other Co', 'PV Associate')
+    ]));`], { env, encoding: 'utf8' });
+  assert.strictEqual(portalCheck.status, 0, portalCheck.stderr);
+  assert.deepStrictEqual(JSON.parse(portalCheck.stdout), ['url', 'portal_role', '']);
+
   fs.rmSync(dir, { recursive: true, force: true });
   console.log('guard.test.js: ok');
 })().catch(e => { console.error(e); process.exit(1); });

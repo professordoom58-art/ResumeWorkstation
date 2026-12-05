@@ -1,12 +1,15 @@
-// node indeed_apply.js <url> [--go] - Indeed 'Apply with Indeed' flow.
+// node indeed_apply.js <url> [--go] [--force] - Indeed 'Apply with Indeed' flow.
 // Default: opens the flow and prints every screen it can see, changes nothing.
-// --go: clicks Continue/Next while the screen holds no unfilled required field it cannot answer, then submits.
+// --go: checks sent_all.json guard, clicks Continue/Next while no unfilled required fields remain, submits, and records.
 const path = require('path');
 const L = require('./lib');
+const G = require('./guard');
 
 const url = process.argv[2];
 const go = process.argv.includes('--go');
-if (!url) { console.error('usage: node indeed_apply.js <url> [--go]'); process.exit(2); }
+const force = process.argv.includes('--force');
+if (!url) { console.error('usage: node indeed_apply.js <url> [--go] [--force]'); process.exit(2); }
+G.requireGuard();
 
 const snap = (page) => page.evaluate(() => {
   const t = document.body.innerText.replace(/\n{2,}/g, '\n');
@@ -18,6 +21,8 @@ const snap = (page) => page.evaluate(() => {
   return {
     url: location.href,
     title: document.title.slice(0, 90),
+    role: ((document.querySelector('h1, [data-testid="jobsearch-JobInfoHeader-title"]') || {}).innerText || '').trim(),
+    company: ((document.querySelector('[data-testid="inlineHeader-companyName"], [data-company-name]') || {}).innerText || '').trim(),
     applied: /applied|application submitted/i.test(t) && /your application|has been sent|applied/i.test(t),
     buttons: btns.slice(0, 14),
     required: req.slice(0, 10),
@@ -26,11 +31,22 @@ const snap = (page) => page.evaluate(() => {
 });
 
 (async () => {
+  const preHit = G.portalAlreadyApplied(url, 'indeed', '', '');
+  if (preHit && !force) {
+    console.log(`ABORT: already applied in sent_all.json (${preHit}) - pass --force to override`);
+    process.exit(0);
+  }
   const { browser } = await L.attach();
   const page = await browser.contexts()[0].newPage();
   await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 });
   await page.waitForTimeout(4000);
-  console.log('JOB', JSON.stringify(await snap(page)));
+  const jobSnap = await snap(page);
+  console.log('JOB', JSON.stringify(jobSnap));
+  const dupHit = G.portalAlreadyApplied(url, 'indeed', jobSnap.company, jobSnap.role || jobSnap.title);
+  if (dupHit && !force) {
+    console.log(`ABORT: already applied in sent_all.json (${dupHit}) - pass --force to override`);
+    L.done(); return;
+  }
 
   const clicked = await page.evaluate(() => {
     const b = [...document.querySelectorAll('button, a')]
@@ -59,6 +75,18 @@ const snap = (page) => page.evaluate(() => {
     }, label);
     await page.waitForTimeout(5000);
   }
-  console.log('FINAL', JSON.stringify(await snap(page)));
+  const finalSnap = await snap(page);
+  console.log('FINAL', JSON.stringify(finalSnap));
+  if (go && finalSnap.applied) {
+    G.recordPortal({
+      portal: 'indeed',
+      company: jobSnap.company,
+      role: jobSnap.role || jobSnap.title,
+      url,
+      result: 'SENT',
+      note: 'indeed_apply.js --go submitted',
+    });
+    console.log('RECORDED in sent_all.json');
+  }
   L.done();
 })().catch(e => { console.error('ERR', e.message); process.exit(1); });

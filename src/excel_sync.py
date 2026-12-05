@@ -18,6 +18,7 @@
       Update one row. Used by the dashboard and by the AI after it builds a tailored resume.
 """
 import os, sys, json, re, datetime, argparse
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
@@ -139,6 +140,59 @@ def cell_text(text, limit=250):
     return re.sub(r"\s+", " ", text).strip()[:limit]
 
 
+def _canon_url(u):
+    if not u:
+        return ""
+    p = urlsplit(str(u).strip())
+    q = [(k, v) for k, v in parse_qsl(p.query) if not k.lower().startswith(("utm_", "ref", "src", "from", "trk", "tracking"))]
+    return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path.rstrip("/").lower(), urlencode(q), ""))
+
+
+def _portal_key(portal, company, role):
+    norm = lambda s: re.sub(r"[^a-z0-9]+", " ", str(s or "").lower()).strip()
+    p, c, r = norm(portal), norm(company), norm(role)
+    return f"{p}:{c}|{r}" if (p and c and r) else ""
+
+
+def _sync_portal(wb, sent):
+    if "Apply on site" not in wb.sheetnames:
+        return 0
+    ws = wb["Apply on site"]
+    H = {str(c.value).strip(): c.column for c in ws[1] if c.value is not None}
+    if not {"Link", "Applied?", "Notes"} <= set(H):
+        return 0
+    by_url, by_key = {}, {}
+    for v in sent.values():
+        if v.get("result") not in ("SENT", "SKIP_EXISTING"):
+            continue
+        u = _canon_url(v.get("url") or (v.get("to") if str(v.get("to", "")).startswith("http") else ""))
+        if u:
+            by_url[u] = v
+        pk = v.get("portal_key") or _portal_key(v.get("portal"), v.get("company"), v.get("role"))
+        if pk:
+            by_key[pk] = v
+    n = 0
+    for r in range(2, ws.max_row + 1):
+        link = ws.cell(r, H["Link"]).value
+        comp = ws.cell(r, H["Company"]).value if "Company" in H else ""
+        role = ws.cell(r, H["Role"]).value if "Role" in H else ""
+        site = ws.cell(r, H["Site"]).value if "Site" in H else ""
+        rec = by_url.get(_canon_url(link)) or by_key.get(_portal_key(site, comp, role))
+        if not rec:
+            continue
+        cur = str(ws.cell(r, H["Applied?"]).value or "").strip().lower()
+        if cur != "yes":
+            ws.cell(r, H["Applied?"]).value = "Yes"
+            n += 1
+        d = first_date(rec.get("at"))
+        tag = f"Applied via {rec.get('portal') or site or 'portal'}" + (f" on {d.isoformat()}" if d else "")
+        prev = str(ws.cell(r, H["Notes"]).value or "").strip()
+        if tag not in prev:
+            merged = f"{prev}; {tag}".strip("; ") if prev else tag
+            xl_text(ws.cell(r, H["Notes"], cell_text(merged)))
+    return n
+
+
 def sync(date):
     path, wb, ws, H = load(date)
     had_pivot = "Pivot" in wb.sheetnames
@@ -169,9 +223,10 @@ def sync(date):
             note += f"; send time unreadable ({v.get('at')!r}) - fill Date Sent by hand"
         xl_text(ws.cell(r, H["Notes"], cell_text(note)))
         n += 1
+    np = _sync_portal(wb, sent)
     wb.save(path)
     _refresh_pivot(path, had_pivot)
-    print(f"marked {n} rows Sent in {path}")
+    print(f"marked {n} rows Sent and {np} Apply-on-site rows Applied in {path}")
 
 
 if __name__ == "__main__":
